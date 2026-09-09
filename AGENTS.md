@@ -38,6 +38,13 @@ DevSpace is a local development execution layer for MCP hosts such as ChatGPT an
 - Keep all source mutations in Workbridge; Graft is not an editing authority.
 - Do not invoke Graft merely because it is available, and do not run `graft init`, add a separate Graft MCP, or install global hooks without explicit approval.
 
+## Lexical search policy
+
+- Prefer `tgrep-iw` for ordinary repository-wide text/code discovery. The wrapper ensures the repository's persistent `tgrep serve` process and keeps its index outside the checkout.
+- Use `rg` for final negative/completeness checks, immediately-after-edit verification when watcher freshness is correctness-critical, and small localized searches where the location is already known.
+- Keep `tgrep-iw` and `rg` as lexical backends, not as peers of Serena/Graft/Codebase Memory. Use Serena for precise symbol/reference/diagnostic evidence and the graph tools for their documented repository-intelligence roles.
+- Do not start or stop repository `tgrep serve` processes manually during normal work. The wrapper owns per-repository ensure and Swibo owns pool-wide Start/Stop.
+
 Pi's SDK currently provides mature local coding primitives. DevSpace wraps those primitives in a Streamable HTTP MCP server and adds the product-specific boundaries around them: approved roots, workspace state, instructions, process sessions, worktrees, artifacts, review checkpoints, widgets, and subagent execution.
 
 DevSpace owns tooling mechanics. The model receives only meaningful and actionable choices. The user sees outcomes. Tool defination should not leak internal implementation or it shoudn't be giving unwanted options to model to choose from if tooling can handle this.

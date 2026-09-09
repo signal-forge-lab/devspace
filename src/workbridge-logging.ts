@@ -8,7 +8,7 @@ export type HttpRequestClassification = "request" | "auth" | "probe" | "error";
 
 type LogFields = Record<string, unknown>;
 
-export type LoggedCommandKind = "graft" | "rg" | "mixed";
+export type LoggedCommandKind = "graft" | "rg" | "tgrep" | "mixed";
 export type LoggedGraftCommandAction = "build" | "map" | "ask" | "callers" | "skeleton" | "grep" | "other";
 
 export interface WorkbridgeToolUsageLogEntry {
@@ -173,8 +173,10 @@ export function commandUsageFields(
     /(?:^|(?:&&|\|\||[&|;])\s*)(?:npx(?:\.cmd|\.exe)?\s+(?:(?:-y|--yes)\s+)?@nanonets\/graft(?:@[^\s"'&|;]+)?|graft(?:\.cmd|\.exe)?)(?=\s|$)/i,
   );
   const hasRg = /(?:^|(?:&&|\|\||[&|;])\s*)rg(?:\.exe)?(?=\s|$)/i.test(command);
+  const hasTgrep = /(?:^|(?:&&|\|\||[&|;])\s*)(?:tgrep(?:\.exe)?|tgrep-iw(?:\.cmd)?)(?=\s|$)/i.test(command);
 
-  if (!graftMatch && !hasRg) return {};
+  if (!graftMatch && !hasRg && !hasTgrep) return {};
+  if (hasTgrep) return { commandKind: "tgrep" };
 
   const commandKind: LoggedCommandKind = graftMatch && hasRg
     ? "mixed"

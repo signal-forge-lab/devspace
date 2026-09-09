@@ -96,6 +96,14 @@ assert.deepEqual(
   { commandKind: "rg" },
 );
 assert.deepEqual(
+  loggedCommandFields(config, "exec_command", "tgrep-iw -n secret-value src", 28),
+  { commandKind: "tgrep" },
+);
+assert.deepEqual(
+  loggedCommandFields(config, "exec_command", "tgrep -n secret-value src", 25),
+  { commandKind: "tgrep" },
+);
+assert.deepEqual(
   loggedCommandFields(
     config,
     "exec_command",
@@ -106,6 +114,10 @@ assert.deepEqual(
 );
 assert.deepEqual(
   loggedCommandFields(config, "exec_command", "echo rg secret-value", 20),
+  {},
+);
+assert.deepEqual(
+  loggedCommandFields(config, "exec_command", "echo tgrep secret-value", 23),
   {},
 );
 assert.deepEqual(
