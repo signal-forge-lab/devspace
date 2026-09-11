@@ -1,6 +1,6 @@
 {
   "formatVersion": 3,
-  "packageVersion": "1.0.8-workbridge.3",
+  "packageVersion": "1.0.8-workbridge.4",
   "source": "SHA-256 of canonical full in-memory MCP tools/list contracts",
   "configuration": {
     "toolSurface": "upstream-codex-plus-workbridge",
