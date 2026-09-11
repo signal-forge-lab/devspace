@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { lstat, open, realpath, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { parseSafeWindowsArtifactRelativePath } from "./artifact-path-windows.js";
 import { isPathInsideRoot } from "./roots.js";
 
-export const MAX_EMBEDDED_ZIP_BYTES = 10 * 1024 * 1024;
+export const MAX_EMBEDDED_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_EMBEDDED_ZIP_BYTES = MAX_EMBEDDED_FILE_BYTES;
 const READ_CHUNK_BYTES = 64 * 1024;
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
@@ -40,7 +42,24 @@ export interface PublishedWorkspaceZip extends WorkspaceZipArtifact {
   blob: string;
 }
 
+export interface WorkspaceFileArtifact {
+  path: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  resourceUri: string;
+}
+
+export interface PublishedWorkspaceFile extends WorkspaceFileArtifact {
+  blob: string;
+}
+
 interface LoadedWorkspaceZip extends WorkspaceZipArtifact {
+  bytes: Buffer;
+}
+
+interface LoadedWorkspaceFile extends WorkspaceFileArtifact {
   bytes: Buffer;
 }
 
@@ -65,6 +84,26 @@ export async function publishWorkspaceZip(input: {
   };
 }
 
+export async function inspectWorkspaceFile(input: {
+  workspaceRoot: string;
+  path: string;
+  maxBytes?: number;
+}): Promise<WorkspaceFileArtifact> {
+  return withoutBytes(await loadWorkspaceFile(input));
+}
+
+export async function publishWorkspaceFile(input: {
+  workspaceRoot: string;
+  path: string;
+  maxBytes?: number;
+}): Promise<PublishedWorkspaceFile> {
+  const loaded = await loadWorkspaceFile(input);
+  return {
+    ...withoutBytes(loaded),
+    blob: loaded.bytes.toString("base64"),
+  };
+}
+
 async function loadWorkspaceZip({
   workspaceRoot,
   path,
@@ -74,14 +113,38 @@ async function loadWorkspaceZip({
   path: string;
   maxBytes?: number;
 }): Promise<LoadedWorkspaceZip> {
+  const normalizedPath = normalizeRelativeArtifactPath(path);
+  if (!normalizedPath.toLowerCase().endsWith(".zip")) {
+    throw new WorkspaceArtifactPublishError(
+      "artifact_path_invalid",
+      "publish_artifact/embedded_zip accepts only .zip files.",
+    );
+  }
+  const loaded = await loadWorkspaceFile({ workspaceRoot, path: normalizedPath, maxBytes });
+  assertZipSignature(loaded.bytes, loaded.path);
+  return {
+    ...loaded,
+    mimeType: "application/zip",
+  };
+}
+
+async function loadWorkspaceFile({
+  workspaceRoot,
+  path,
+  maxBytes = MAX_EMBEDDED_FILE_BYTES,
+}: {
+  workspaceRoot: string;
+  path: string;
+  maxBytes?: number;
+}): Promise<LoadedWorkspaceFile> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
     throw new WorkspaceArtifactPublishError(
       "artifact_too_large",
-      "Embedded ZIP size limit must be a positive integer.",
+      "Embedded artifact size limit must be a positive integer.",
     );
   }
 
-  const normalizedPath = normalizeRelativeZipPath(path);
+  const normalizedPath = normalizeRelativeArtifactPath(path);
   const root = await realpath(workspaceRoot);
   const parts = normalizedPath.split("/");
   let candidate = root;
@@ -95,7 +158,7 @@ async function loadWorkspaceZip({
       if (isMissingPathError(error)) {
         throw new WorkspaceArtifactPublishError(
           "artifact_not_found",
-          `ZIP artifact does not exist: ${normalizedPath}`,
+          `Artifact does not exist: ${normalizedPath}`,
         );
       }
       throw error;
@@ -103,13 +166,13 @@ async function loadWorkspaceZip({
     if (metadata.isSymbolicLink()) {
       throw new WorkspaceArtifactPublishError(
         "artifact_symlink_unsafe",
-        `ZIP artifact path must not contain symbolic links: ${normalizedPath}`,
+        `Artifact path must not contain symbolic links: ${normalizedPath}`,
       );
     }
     if (index < parts.length - 1 && !metadata.isDirectory()) {
       throw new WorkspaceArtifactPublishError(
         "artifact_not_found",
-        `ZIP artifact does not exist: ${normalizedPath}`,
+        `Artifact does not exist: ${normalizedPath}`,
       );
     }
   }
@@ -117,13 +180,13 @@ async function loadWorkspaceZip({
   if (!metadata?.isFile()) {
     throw new WorkspaceArtifactPublishError(
       "artifact_not_file",
-      `ZIP artifact must be a regular file: ${normalizedPath}`,
+      `Artifact must be a regular file: ${normalizedPath}`,
     );
   }
   if (metadata.size > maxBytes) {
     throw new WorkspaceArtifactPublishError(
       "artifact_too_large",
-      `ZIP artifact exceeds the ${maxBytes}-byte embedded transfer limit: ${normalizedPath}`,
+      `Artifact exceeds the ${maxBytes}-byte embedded transfer limit: ${normalizedPath}`,
     );
   }
 
@@ -131,7 +194,7 @@ async function loadWorkspaceZip({
   if (!isPathInsideRoot(canonicalPath, root)) {
     throw new WorkspaceArtifactPublishError(
       "artifact_symlink_unsafe",
-      `ZIP artifact resolves outside the selected workspace: ${normalizedPath}`,
+      `Artifact resolves outside the selected workspace: ${normalizedPath}`,
     );
   }
 
@@ -146,16 +209,15 @@ async function loadWorkspaceZip({
     if (BigInt(bytes.length) !== BigInt(finalMetadata.size)) {
       throw new WorkspaceArtifactPublishError(
         "artifact_changed_during_read",
-        `ZIP artifact changed while it was being read: ${normalizedPath}`,
+        `Artifact changed while it was being read: ${normalizedPath}`,
       );
     }
-    assertZipSignature(bytes, normalizedPath);
     const digest = createHash("sha256").update(bytes).digest("hex");
     const fileName = basename(normalizedPath);
     return {
       path: normalizedPath,
       fileName,
-      mimeType: "application/zip",
+      mimeType: mimeTypeForFileName(fileName),
       sizeBytes: bytes.length,
       sha256: `sha256:${digest}`,
       resourceUri: `workbridge://published-artifact/${digest}/${encodeURIComponent(fileName)}`,
@@ -186,13 +248,23 @@ async function readBounded(handle: FileHandle, maxBytes: number, path: string): 
   return Buffer.concat(chunks, totalBytes);
 }
 
-function normalizeRelativeZipPath(input: string): string {
+function normalizeRelativeArtifactPath(input: string): string {
   const trimmed = input.trim();
   if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) {
     throw new WorkspaceArtifactPublishError(
       "artifact_path_invalid",
-      "publish_artifact requires a non-empty ZIP path without control characters.",
+      "publish_artifact requires a non-empty file path without control characters.",
     );
+  }
+  if (process.platform === "win32") {
+    const parsed = parseSafeWindowsArtifactRelativePath(trimmed);
+    if (!parsed) {
+      throw new WorkspaceArtifactPublishError(
+        "artifact_path_invalid",
+        "publish_artifact path must be a safe relative Windows file path inside the selected workspace.",
+      );
+    }
+    return parsed.path;
   }
   if (/^[\\/]/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed)) {
     throw new WorkspaceArtifactPublishError(
@@ -208,14 +280,20 @@ function normalizeRelativeZipPath(input: string): string {
       "publish_artifact path must not contain traversal segments.",
     );
   }
-  const normalized = parts.join("/");
-  if (!normalized.toLowerCase().endsWith(".zip")) {
-    throw new WorkspaceArtifactPublishError(
-      "artifact_path_invalid",
-      "publish_artifact/embedded_zip accepts only .zip files.",
-    );
-  }
-  return normalized;
+  return parts.join("/");
+}
+
+function mimeTypeForFileName(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".zip")) return "application/zip";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".csv")) return "text/plain";
+  return "application/octet-stream";
 }
 
 function assertSameFile(
@@ -230,7 +308,7 @@ function assertSameFile(
   ) {
     throw new WorkspaceArtifactPublishError(
       "artifact_changed_during_read",
-      `ZIP artifact changed before it could be published: ${path}`,
+      `Artifact changed before it could be published: ${path}`,
     );
   }
 }
@@ -245,7 +323,11 @@ function assertZipSignature(bytes: Buffer, path: string): void {
   }
 }
 
-function withoutBytes(loaded: LoadedWorkspaceZip): WorkspaceZipArtifact {
+function withoutBytes(loaded: LoadedWorkspaceZip): WorkspaceZipArtifact;
+function withoutBytes(loaded: LoadedWorkspaceFile): WorkspaceFileArtifact;
+function withoutBytes(
+  loaded: LoadedWorkspaceZip | LoadedWorkspaceFile,
+): WorkspaceZipArtifact | WorkspaceFileArtifact {
   const { bytes: _bytes, ...artifact } = loaded;
   return artifact;
 }

@@ -234,12 +234,16 @@ const WORKSPACE_ACTIONS: Record<WorkspaceActionName, WorkspaceActionDefinition> 
     },
   },
   publish_artifact: {
-    description: "Publish one existing workspace ZIP to the MCP host as an embedded file resource.",
+    description: "Publish one existing workspace file to the MCP host as an embedded file resource.",
     defaultPreset: "embedded_zip",
     policy: ["read_only", "external_effect"],
     presets: {
       embedded_zip: {
         description: "Return one existing ZIP as an MCP embedded resource without printing Base64 text.",
+        validateParameters: validatePublishArtifactParameters,
+      },
+      embedded_file: {
+        description: "Return one existing small file as an MCP embedded resource without printing Base64 text.",
         validateParameters: validatePublishArtifactParameters,
       },
     },
@@ -345,12 +349,13 @@ export async function resolveWorkspaceAction(
 
   if (input.action === "publish_artifact") {
     const path = publishArtifactPathParameter(parameters);
+    const artifactLabel = presetName === "embedded_zip" ? "embedded ZIP" : "embedded file";
     return {
       action: input.action,
       preset: presetName,
       parameters: { path },
-      command: `publish embedded ZIP ${JSON.stringify(path)}`,
-      displayCommand: `publish embedded ZIP ${JSON.stringify(path)}`,
+      command: `publish ${artifactLabel} ${JSON.stringify(path)}`,
+      displayCommand: `publish ${artifactLabel} ${JSON.stringify(path)}`,
       description: preset.description,
       policy: [...definition.policy],
       profileEvidence: [],
@@ -358,7 +363,7 @@ export async function resolveWorkspaceAction(
       artifacts: [{
         path,
         kind: "file",
-        description: "Existing ZIP selected for embedded MCP transfer.",
+        description: `Existing ${presetName === "embedded_zip" ? "ZIP" : "file"} selected for embedded MCP transfer.`,
       }],
     };
   }

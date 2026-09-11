@@ -105,9 +105,32 @@ download hosts and redirects. Arbitrary URL strings, local source paths,
 credentials, malformed references, and unknown object fields are rejected.
 
 Absolute paths, traversal, symlinked parents, and existing destinations also
-fail closed. Downloads stream under the configured per-file limit and are
-published without overwrite as owner-only files. DevSpace does not extract or
+fail closed. Windows additionally rejects drive-relative paths, UNC/device
+namespaces, alternate data streams, DOS reserved names, invalid filename
+characters, and trailing dots/spaces. Downloads stream under the configured
+per-file limit and are published without overwrite. Linux stages with POSIX
+owner-only permissions; Windows inherits the validated destination directory's
+ACL rather than claiming POSIX `0600` semantics. DevSpace does not extract or
 execute transferred content.
+
+Linux uses descriptor-anchored directory operations. The Node-only Windows
+implementation repeatedly checks directory identity and canonical containment
+and rejects links/junctions visible through Node's filesystem metadata, but it
+does not claim Linux-equivalent elimination of filesystem races or complete
+visibility into every possible Windows reparse tag.
+
+## Workspace File Publication
+
+`run_workspace_action` can publish an existing small workspace file through the
+`publish_artifact` action. `embedded_file` uses the same workspace-containment,
+symlink rejection, bounded read, file-identity, and SHA-256 checks as the
+existing `embedded_zip` path. `embedded_zip` keeps its additional ZIP extension
+and signature validation.
+
+The publication action is read-only with respect to the workspace and is capped
+at 10 MiB. The Base64 representation exists only inside the MCP embedded
+resource payload; Workbridge does not print it to shell output or logs. Large
+ResourceLink-style publication is intentionally not enabled by this path.
 
 ## Logs
 

@@ -40,6 +40,8 @@ const embeddedZipBytes = Buffer.from([
   0x00, 0x00,
 ]);
 await writeFile(join(artifactProjectRoot, "dist", "artifact.zip"), embeddedZipBytes);
+const embeddedFileBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01]);
+await writeFile(join(artifactProjectRoot, "dist", "artifact.png"), embeddedFileBytes);
 const aoProjectRoot = join(temporaryRoot, "ao-python-project");
 const aoInputRoot = join(temporaryRoot, "ao-inputs");
 await mkdir(join(aoProjectRoot, "tradingagents"), { recursive: true });
@@ -454,6 +456,28 @@ try {
   assert.deepEqual(
     Buffer.from(requiredString(resourceBody, "blob"), "base64"),
     embeddedZipBytes,
+  );
+
+  const genericArtifactCall = await client.callTool({
+    name: "run_workspace_action",
+    arguments: {
+      workspaceId: artifactWorkspaceId,
+      action: "publish_artifact",
+      preset: "embedded_file",
+      parameters: { path: "dist/artifact.png" },
+    },
+  });
+  const genericArtifactResult = structured(genericArtifactCall);
+  assert.equal(genericArtifactResult.status, "completed");
+  assert.equal(genericArtifactResult.executed, true);
+  const genericArtifactContent = record(genericArtifactCall).content as Array<Record<string, unknown>>;
+  const genericResource = genericArtifactContent.find((entry) => entry.type === "resource");
+  assert.ok(genericResource);
+  const genericResourceBody = record(genericResource.resource);
+  assert.equal(genericResourceBody.mimeType, "image/png");
+  assert.deepEqual(
+    Buffer.from(requiredString(genericResourceBody, "blob"), "base64"),
+    embeddedFileBytes,
   );
 } finally {
   await client.close().catch(() => undefined);

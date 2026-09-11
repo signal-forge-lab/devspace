@@ -14,6 +14,10 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { ArtifactError } from "./artifact-error.js";
+import {
+  normalizeWindowsArtifactDestination,
+  prepareWindowsArtifactDestinationDirectory,
+} from "./artifact-destination-windows.js";
 import type { ServerConfig } from "./config.js";
 import {
   describeIncomingArtifactValue,
@@ -35,7 +39,7 @@ const PARTIAL_PREFIX = ".devspace-download-";
 const PARTIAL_SUFFIX = ".partial";
 const STALE_PARTIAL_AGE_MS = 24 * 60 * 60 * 1_000;
 const MAX_STALE_PARTIAL_CLEANUP = 32;
-const ARTIFACT_DOWNLOAD_PLATFORMS = new Set<NodeJS.Platform>(["linux"]);
+const ARTIFACT_DOWNLOAD_PLATFORMS = new Set<NodeJS.Platform>(["linux", "win32"]);
 
 const openAIFileReferenceInputSchema = z.strictObject({
   download_url: z.string(),
@@ -74,6 +78,7 @@ export function isArtifactDownloadSupportedPlatform(
 interface SecureDestinationDirectory {
   handle: FileHandle;
   anchorPath: string;
+  validate?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -119,6 +124,12 @@ export function registerArtifactTools(
       annotations: ARTIFACT_WRITE_ANNOTATIONS,
     },
     async (input) => executeArtifactTool(config, input, async () => {
+      if (!config.artifactsEnabled) {
+        throw new ArtifactError(
+          "artifact_download_disabled",
+          "Native file download is disabled by configuration.",
+        );
+      }
       const workspace = workspaces.getWorkspace(input.workspaceId);
       const downloaded = await downloadIncomingArtifact({
         registry: incomingRegistry,
@@ -194,16 +205,24 @@ export async function downloadIncomingArtifact({
       );
     }
 
-    workspaceHandle = await openDirectoryNoFollow(
-      workspaceRoot,
-      "artifact_workspace_unsafe",
-      "Selected workspace root is not a real directory.",
-    );
-    destinationDirectory = await prepareDestinationDirectory(
-      workspaceHandle,
-      destination.parentParts,
-    );
+    if (process.platform === "win32") {
+      destinationDirectory = await prepareWindowsArtifactDestinationDirectory(
+        workspaceRoot,
+        destination.parentParts,
+      );
+    } else {
+      workspaceHandle = await openDirectoryNoFollow(
+        workspaceRoot,
+        "artifact_workspace_unsafe",
+        "Selected workspace root is not a real directory.",
+      );
+      destinationDirectory = await prepareDestinationDirectory(
+        workspaceHandle,
+        destination.parentParts,
+      );
+    }
     await cleanupStalePartials(destinationDirectory);
+    await assertDestinationDirectorySafe(destinationDirectory);
 
     partialPath = join(
       destinationDirectory.anchorPath,
@@ -214,6 +233,7 @@ export async function downloadIncomingArtifact({
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW,
       0o600,
     );
+    await assertDestinationDirectorySafe(destinationDirectory);
 
     const hash = createHash("sha256");
     let size = 0;
@@ -379,6 +399,9 @@ function descriptorDirectoryPath(handle: FileHandle): string {
 }
 
 function normalizeArtifactDestination(value: string): ArtifactDestination {
+  if (process.platform === "win32") {
+    return normalizeWindowsArtifactDestination(value);
+  }
   const rawParts = value.split(sep);
   if (
     !value
@@ -486,11 +509,12 @@ async function publishDestination(
   handle: FileHandle,
   publishLink: typeof link,
 ): Promise<void> {
-  await assertDirectoryHandle(directory.handle);
+  await assertDestinationDirectorySafe(directory);
   const candidate = join(directory.anchorPath, filename);
   try {
     await publishLink(partialPath, candidate);
     assertPublishedArtifactEntry(await lstat(candidate), writtenEntry);
+    await assertDestinationDirectorySafe(directory);
   } catch (error) {
     if (isNodeError(error) && error.code === "EEXIST") {
       throw new ArtifactError(
@@ -526,7 +550,7 @@ function assertPublishedArtifactEntry(
 async function cleanupStalePartials(
   directory: SecureDestinationDirectory,
 ): Promise<void> {
-  await assertDirectoryHandle(directory.handle);
+  await assertDestinationDirectorySafe(directory);
   const entries = await readdir(directory.anchorPath, { withFileTypes: true });
   let inspected = 0;
   const cutoff = Date.now() - STALE_PARTIAL_AGE_MS;
@@ -549,6 +573,13 @@ async function cleanupStalePartials(
     ) continue;
     await unlink(path).catch(() => undefined);
   }
+}
+
+async function assertDestinationDirectorySafe(
+  directory: SecureDestinationDirectory,
+): Promise<void> {
+  await assertDirectoryHandle(directory.handle);
+  await directory.validate?.();
 }
 
 async function writeAll(

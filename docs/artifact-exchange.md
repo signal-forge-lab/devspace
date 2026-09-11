@@ -37,8 +37,42 @@ file-object shape, trusted OpenAI download hosts, and redirects before streaming
 Malformed references, unknown fields, absolute paths, traversal, and symlinked
 parents are rejected.
 
-Downloads are streamed under `artifacts.maxFileBytes` and published as
-owner-only files without overwriting an existing destination. The tool is
-currently available on Linux. It is not registered on macOS, Windows, or BSD
-because Node.js does not expose the required descriptor-relative filesystem
-operations there.
+Downloads are streamed under `artifacts.maxFileBytes` and published without
+overwriting an existing destination. Linux uses descriptor-anchored directory
+operations and creates the staged file with owner-only POSIX permissions.
+Windows uses the same source validation, streaming, size, and hash pipeline with
+Windows-specific path validation, link/junction checks, same-directory partials,
+and no-clobber publication. Windows files inherit the destination directory's
+ACL; POSIX `0600` semantics are not claimed there.
+
+The Node-only Windows path performs repeated identity and canonical-path checks
+around path-based filesystem operations, but it does not claim the same
+TOCTOU-resistant guarantee as the Linux descriptor-anchored implementation.
+macOS and BSD remain unsupported.
+
+## Publish a small workspace file
+
+Use the existing `run_workspace_action` tool to return an existing small file
+to the MCP host. This does not add another MCP tool.
+
+```text
+run_workspace_action({
+  workspaceId: "ws_123",
+  action: "publish_artifact",
+  preset: "embedded_file",
+  parameters: { path: "dist/generated-image.png" }
+})
+```
+
+`embedded_file` accepts a regular workspace file up to 10 MiB, validates that
+the path stays inside the workspace without symlink traversal, reads the file
+through a stable file handle, computes SHA-256, and returns an MCP embedded
+resource. Common image, PDF, ZIP, JSON, and text extensions receive a MIME hint;
+other files use `application/octet-stream`.
+
+The existing `embedded_zip` preset remains available and additionally requires
+a `.zip` path and ZIP signature. Binary Base64 is carried only in the MCP
+embedded-resource payload; it must not be printed through `exec_command`.
+
+Large-file ResourceLink transport is not part of this implementation and
+remains an experimental follow-up.

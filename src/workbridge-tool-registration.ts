@@ -51,10 +51,14 @@ import {
 import { commandUsageFields, writeWorkbridgeToolUsageLog } from "./workbridge-logging.js";
 import type { WorkspaceRegistry } from "./workspaces.js";
 import {
+  inspectWorkspaceFile,
   inspectWorkspaceZip,
+  publishWorkspaceFile,
   publishWorkspaceZip,
   WorkspaceArtifactPublishError,
+  type PublishedWorkspaceFile,
   type PublishedWorkspaceZip,
+  type WorkspaceFileArtifact,
   type WorkspaceZipArtifact,
 } from "./workspace-artifact-publish.js";
 import {
@@ -93,7 +97,7 @@ type ToolContent =
       type: "resource";
       resource: {
         uri: string;
-        mimeType: "application/zip";
+        mimeType: string;
         blob: string;
       };
       annotations: {
@@ -227,7 +231,7 @@ export function workbridgeServerInstructions(): string {
     : " download_artifact remains visible for a stable tool contract but native file download is unsupported on this host platform.";
 
   const outgoingArtifactInstruction =
-    " To return an existing workspace ZIP to the user, call run_workspace_action with action=publish_artifact, preset=embedded_zip, and parameters.path. Never print ZIP or binary Base64 through exec_command.";
+    " To return an existing small workspace file to the user, call run_workspace_action with action=publish_artifact and parameters.path; use preset=embedded_file for generic files or preset=embedded_zip for ZIP validation. Never print binary Base64 through exec_command.";
 
   return `Use ${PRODUCT_DISPLAY_NAME} as a local coding workspace. The public tool surface follows the upstream Codex profile, adds Workbridge-owned extensions, and keeps explicitly disabled capabilities out of the runtime. Call open_workspace once per project folder or worktree and reuse its workspaceId. Use read for direct file reads, run_semantic_action for precise read-only symbol/reference/implementation/declaration/diagnostics queries, run_graft_action for lightweight read-only repository orientation and graph lookup, run_codebase_memory_action for persistent architecture/impact/semantic/deep-graph analysis, apply_patch for all file modifications, ${WORKBRIDGE_REVIEW_TOOL_NAME} once after the final related file change for the combined change review, exec_command for ad hoc inspection, tests, builds, and commands, write_stdin to poll or interact with running processes, run_workspace_action for registered repeatable actions whose implementation and policy are owned by Workbridge, and download_artifact for MCP-host native files.${artifactInstruction}${outgoingArtifactInstruction}${patchConsolidationInstruction} Follow instructions returned by open_workspace; read applicable instruction and skill files before working in their scope.${SOFT_PAUSE_SERVER_INSTRUCTION}`;
 }
@@ -1499,11 +1503,20 @@ async function publishArtifactActionResponse({
   startedAt: number;
 }) {
   const path = String(resolved.parameters.path ?? "");
-  let artifact: WorkspaceZipArtifact | PublishedWorkspaceZip;
+  let artifact:
+    | WorkspaceFileArtifact
+    | PublishedWorkspaceFile
+    | WorkspaceZipArtifact
+    | PublishedWorkspaceZip;
   try {
-    artifact = dryRun
-      ? await inspectWorkspaceZip({ workspaceRoot: cwd, path })
-      : await publishWorkspaceZip({ workspaceRoot: cwd, path });
+    const genericFile = resolved.preset === "embedded_file";
+    artifact = genericFile
+      ? (dryRun
+          ? await inspectWorkspaceFile({ workspaceRoot: cwd, path })
+          : await publishWorkspaceFile({ workspaceRoot: cwd, path }))
+      : (dryRun
+          ? await inspectWorkspaceZip({ workspaceRoot: cwd, path })
+          : await publishWorkspaceZip({ workspaceRoot: cwd, path }));
   } catch (error) {
     const code = error instanceof WorkspaceArtifactPublishError
       ? error.code
@@ -1512,7 +1525,7 @@ async function publishArtifactActionResponse({
       error instanceof Error ? error.message : String(error),
       resolved.outputRedactions ?? workspacePathRedactions(cwd),
     );
-    const result = `Workspace ZIP publication was rejected: ${message}`;
+    const result = `Workspace artifact publication was rejected: ${message}`;
     logToolCall(config, {
       tool: "run_workspace_action",
       workspaceId,
@@ -1538,8 +1551,9 @@ async function publishArtifactActionResponse({
   }
 
   const elapsed = Math.round(performance.now() - startedAt);
+  const artifactKind = resolved.preset === "embedded_zip" ? "ZIP" : "file";
   const artifactDescription = [
-    "Embedded ZIP for MCP-host download.",
+    `Embedded ${artifactKind} for MCP-host download.`,
     `${artifact.sizeBytes} bytes.`,
     artifact.sha256,
   ].join(" ");
@@ -1551,13 +1565,13 @@ async function publishArtifactActionResponse({
   const result = dryRun
     ? [
         `Dry run action: ${resolved.action}/${resolved.preset}`,
-        `ZIP: ${artifact.path}`,
+        `${artifactKind}: ${artifact.path}`,
         `Size: ${artifact.sizeBytes} bytes`,
         `SHA-256: ${artifact.sha256}`,
         `Policy: ${resolved.policy.join(", ")}`,
       ].join("\n")
     : [
-        `Published ZIP artifact: ${artifact.fileName}`,
+        `Published ${artifactKind} artifact: ${artifact.fileName}`,
         `Path: ${artifact.path}`,
         `Size: ${artifact.sizeBytes} bytes`,
         `SHA-256: ${artifact.sha256}`,
@@ -1571,8 +1585,8 @@ async function publishArtifactActionResponse({
           type: "resource",
           resource: {
             uri: artifact.resourceUri,
-            mimeType: "application/zip",
-            blob: (artifact as PublishedWorkspaceZip).blob,
+            mimeType: artifact.mimeType,
+            blob: (artifact as PublishedWorkspaceFile | PublishedWorkspaceZip).blob,
           },
           annotations: {
             audience: ["assistant", "user"],

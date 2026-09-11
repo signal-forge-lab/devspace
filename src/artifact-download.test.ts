@@ -31,7 +31,7 @@ import {
 const root = await mkdtemp(join(tmpdir(), "devspace-artifact-download-test-"));
 
 try {
-  testOneToolContract();
+  await testOneToolContract();
   testPlatformSupportContract();
   if (isArtifactDownloadSupportedPlatform()) {
     await testSafeDownloadAndConflict(join(root, "downloads"));
@@ -49,7 +49,7 @@ try {
   await rm(root, { recursive: true, force: true });
 }
 
-function testOneToolContract(): void {
+async function testOneToolContract(): Promise<void> {
   const registered = new Map<string, { descriptor: Record<string, unknown>; callback: (input: never) => unknown }>();
   const server = {
     registerTool(
@@ -64,6 +64,7 @@ function testOneToolContract(): void {
 
   registerArtifactTools(server as never, {
     config: {
+      artifactsEnabled: true,
       artifactMaxFileBytes: 1024,
       logging: { toolCalls: false },
     } as never,
@@ -95,15 +96,33 @@ function testOneToolContract(): void {
   });
   assert.equal(rejected.success, false);
   assert.equal(JSON.stringify(rejected).includes(sensitiveExtraValue), false);
+
+  const disabled = new Map<string, { callback: (input: never) => unknown }>();
+  registerArtifactTools(server as never, {
+    config: {
+      artifactsEnabled: false,
+      artifactMaxFileBytes: 1024,
+      logging: { toolCalls: false },
+    } as never,
+    workspaces: {} as never,
+    registerTool(_server, name, _descriptor, callback) {
+      disabled.set(name, { callback: callback as (input: never) => unknown });
+      return {} as never;
+    },
+  });
+  await expectArtifactError(
+    Promise.resolve(disabled.get("download_artifact")?.callback(valid as never)),
+    "artifact_download_disabled",
+  );
 }
 
 function testPlatformSupportContract(): void {
   assert.equal(isArtifactDownloadSupportedPlatform("linux"), true);
+  assert.equal(isArtifactDownloadSupportedPlatform("win32"), true);
   assert.equal(isArtifactDownloadSupportedPlatform("darwin"), false);
   assert.equal(isArtifactDownloadSupportedPlatform("freebsd"), false);
   assert.equal(isArtifactDownloadSupportedPlatform("openbsd"), false);
   assert.equal(isArtifactDownloadSupportedPlatform("netbsd"), false);
-  assert.equal(isArtifactDownloadSupportedPlatform("win32"), false);
 }
 
 async function testUnsupportedPlatform(testRoot: string): Promise<void> {
@@ -143,6 +162,26 @@ async function testSafeDownloadAndConflict(testRoot: string): Promise<void> {
   assert.equal(first.path, "public/images/generated.png");
   assert.deepEqual(await readFile(join(workspaceRoot, first.path)), bytes);
 
+  const empty = await downloadIncomingArtifact({
+    registry: registryFor({ name: "empty.bin", size: 0, stream: Readable.from([]) }),
+    workspaceId: "ws_test",
+    workspaceRoot,
+    maxFileBytes: 1024,
+    file: { native: true },
+    path: "public/images/empty.bin",
+  });
+  assert.equal((await stat(join(workspaceRoot, empty.path))).size, 0);
+
+  const unicode = await downloadIncomingArtifact({
+    registry: registryFor({ name: "ignored.txt", stream: Readable.from(["unicode"]) }),
+    workspaceId: "ws_test",
+    workspaceRoot,
+    maxFileBytes: 1024,
+    file: { native: true },
+    path: "public/images/日本語 file.txt",
+  });
+  assert.equal(await readFile(join(workspaceRoot, unicode.path), "utf8"), "unicode");
+
   await expectArtifactError(
     downloadIncomingArtifact({
       registry: registryFor({
@@ -158,6 +197,23 @@ async function testSafeDownloadAndConflict(testRoot: string): Promise<void> {
     "artifact_destination_exists",
   );
   assert.deepEqual(await readFile(join(workspaceRoot, first.path)), bytes);
+
+  if (process.platform === "win32") {
+    await expectArtifactError(
+      downloadIncomingArtifact({
+        registry: registryFor({
+          name: "case-collision.png",
+          stream: Readable.from(["replacement"]),
+        }),
+        workspaceId: "ws_test",
+        workspaceRoot,
+        maxFileBytes: 1024,
+        file: { native: true },
+        path: "PUBLIC/IMAGES/GENERATED.PNG",
+      }),
+      "artifact_destination_exists",
+    );
+  }
   assert.deepEqual(await readdir(workspaceRoot), ["public"]);
 }
 
@@ -165,7 +221,29 @@ async function testDestinationValidation(testRoot: string): Promise<void> {
   const workspaceRoot = join(testRoot, "workspace");
   await mkdir(workspaceRoot, { recursive: true });
 
-  for (const path of ["../outside.txt", "nested/../outside.txt", "/absolute.txt", "folder/"]) {
+  const invalidPaths = ["../outside.txt", "nested/../outside.txt", "/absolute.txt", "folder/"];
+  if (process.platform === "win32") {
+    invalidPaths.push(
+      "..\\outside.txt",
+      "nested\\..\\outside.txt",
+      "C:\\absolute.txt",
+      "C:drive-relative.txt",
+      "\\\\server\\share\\outside.txt",
+      "\\\\?\\C:\\outside.txt",
+      "\\\\.\\C:\\outside.txt",
+      "file.txt:stream",
+      "CON",
+      "CON.txt",
+      "nul.json",
+      "COM1.log",
+      "LPT9.txt",
+      "directory\\.",
+      "trailing-dot.",
+      "trailing-space ",
+      "control-\u0001.txt",
+    );
+  }
+  for (const path of invalidPaths) {
     await expectArtifactError(
       downloadIncomingArtifact({
         registry: registryFor({ name: "blocked.txt", stream: Readable.from(["blocked"]) }),
@@ -258,13 +336,11 @@ async function testCrashLeftoverCleanup(testRoot: string): Promise<void> {
 }
 
 async function testSymlinkRejection(testRoot: string): Promise<void> {
-  if (process.platform === "win32") return;
-
   const outside = join(testRoot, "outside");
   await mkdir(outside, { recursive: true, mode: 0o700 });
 
   const linkedWorkspaceRoot = join(testRoot, "linked-workspace");
-  await symlink(outside, linkedWorkspaceRoot, "dir");
+  await symlink(outside, linkedWorkspaceRoot, process.platform === "win32" ? "junction" : "dir");
   await expectArtifactError(
     downloadIncomingArtifact({
       registry: registryFor({ name: "blocked.txt", stream: Readable.from(["blocked"]) }),
@@ -279,7 +355,11 @@ async function testSymlinkRejection(testRoot: string): Promise<void> {
 
   const linkedDestinationRoot = join(testRoot, "linked-destination-workspace");
   await mkdir(linkedDestinationRoot, { recursive: true });
-  await symlink(outside, join(linkedDestinationRoot, "assets"), "dir");
+  await symlink(
+    outside,
+    join(linkedDestinationRoot, "assets"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
   await expectArtifactError(
     downloadIncomingArtifact({
       registry: registryFor({ name: "blocked.txt", stream: Readable.from(["blocked"]) }),
@@ -342,7 +422,11 @@ async function testPublishedPermissions(testRoot: string): Promise<void> {
     process.umask(previousUmask);
   }
 
-  assert.equal((await stat(join(workspaceRoot, "private.txt"))).mode & 0o777, 0o600);
+  const published = await stat(join(workspaceRoot, "private.txt"));
+  assert.equal(published.isFile(), true);
+  if (process.platform !== "win32") {
+    assert.equal(published.mode & 0o777, 0o600);
+  }
 }
 
 function testLogRedaction(): void {

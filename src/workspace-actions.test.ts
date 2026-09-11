@@ -79,7 +79,7 @@ assert.deepEqual(catalog[5]?.presets.map((preset) => preset.name), [
   "freeze_first_execute",
 ]);
 assert.deepEqual(catalog[5]?.policy, ["workspace_modify", "external_effect", "long_running"]);
-assert.deepEqual(catalog[6]?.presets.map((preset) => preset.name), ["embedded_zip"]);
+assert.deepEqual(catalog[6]?.presets.map((preset) => preset.name), ["embedded_zip", "embedded_file"]);
 assert.deepEqual(catalog[6]?.policy, ["read_only", "external_effect"]);
 assert.deepEqual(catalog[7]?.presets.map((preset) => preset.name), ["run_confirm_post"]);
 assert.deepEqual(catalog[7]?.policy, ["workspace_modify", "external_effect", "long_running"]);
@@ -393,6 +393,16 @@ assert.deepEqual(publishArtifact.policy, ["read_only", "external_effect"]);
 assert.deepEqual(publishArtifact.parameters, { path: "dist/example.zip" });
 assert.equal(publishArtifact.plan, undefined);
 assert.match(publishArtifact.command, /publish embedded ZIP/);
+
+const publishGenericArtifact = await resolveWorkspaceAction({
+  workspaceRoot: process.cwd(),
+  action: "publish_artifact",
+  preset: "embedded_file",
+  parameters: { path: "dist/example.png" },
+});
+assert.equal(publishGenericArtifact.preset, "embedded_file");
+assert.deepEqual(publishGenericArtifact.parameters, { path: "dist/example.png" });
+assert.match(publishGenericArtifact.command, /publish embedded file/);
 
 await assert.rejects(
   () => resolveWorkspaceAction({

@@ -22,7 +22,6 @@ import type { Request, Response } from "express";
 import * as z from "zod/v4";
 import {
   isArtifactDownloadSupportedPlatform,
-  registerArtifactTools,
 } from "./artifact-tools.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {
@@ -755,15 +754,6 @@ export function createMcpServer(
       };
     },
   );
-
-  if (config.artifactsEnabled && isArtifactDownloadSupportedPlatform()) {
-    registerArtifactTools(server, {
-      config,
-      workspaces,
-      incomingArtifactAdapters,
-      registerTool: artifactRegisterTool,
-    });
-  }
 
   registerWorkbridgeExtensionTools({
     server,
