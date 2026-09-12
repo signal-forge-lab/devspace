@@ -664,6 +664,7 @@ function registerGraftActionTool({
           plan,
           cwd: workspace.root,
           workspaceRoot: workspace.root,
+          environmentOverrides: { DO_NOT_TRACK: "1" },
           outputRedactions: redactions,
           yieldTimeMs: yieldTimeMs ?? 30_000,
           maxOutputTokens,

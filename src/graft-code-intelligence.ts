@@ -29,7 +29,7 @@ export interface GraftActionPlan {
   plan: WorkspaceActionExecutionPlan;
 }
 
-const GRAFT_PACKAGE = "@nanonets/graft@0.10.1";
+const GRAFT_PACKAGE = "@nanonets/graft@0.18.0";
 
 export function graftGraphDir(stateDir: string, workspaceRoot: string): string {
   const token = createHash("sha256").update(workspaceRoot).digest("hex").slice(0, 24);

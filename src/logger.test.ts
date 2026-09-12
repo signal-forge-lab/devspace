@@ -86,7 +86,7 @@ assert.deepEqual(
   loggedCommandFields(
     config,
     "exec_command",
-    "npx -y @nanonets/graft@0.10.1 --dir \"C:\\repo map\\graph\" callers WorkspaceRegistry.openWorkspace . --json",
+    "npx -y @nanonets/graft@0.18.0 --dir \"C:\\repo map\\graph\" callers WorkspaceRegistry.openWorkspace . --json",
     106,
   ),
   { commandKind: "graft", commandAction: "callers" },
@@ -107,7 +107,7 @@ assert.deepEqual(
   loggedCommandFields(
     config,
     "exec_command",
-    "npx -y @nanonets/graft@0.10.1 map . --json && rg -n secret-value src",
+    "npx -y @nanonets/graft@0.18.0 map . --json && rg -n secret-value src",
     72,
   ),
   { commandKind: "mixed", commandAction: "map" },

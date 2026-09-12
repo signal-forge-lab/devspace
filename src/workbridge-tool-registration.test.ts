@@ -123,7 +123,7 @@ try {
     logToolCall(loggingConfig, {
       tool: "exec_command",
       workspaceId: "ws_usage_test",
-      command: "npx -y @nanonets/graft@0.10.1 --dir C:\\tmp\\graph map . --json",
+      command: "npx -y @nanonets/graft@0.18.0 --dir C:\\tmp\\graph map . --json",
       commandLength: 64,
       success: true,
       durationMs: 123,
