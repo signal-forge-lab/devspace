@@ -1,21 +1,30 @@
 import { randomBytes } from "node:crypto";
 import type { Stats } from "node:fs";
+import { homedir } from "node:os";
+import { Result, type Result as BetterResult } from "better-result";
 import type {
   WorkspaceConversationBinding,
   WorkspaceMode,
+  WorkspaceSession,
   WorkspaceStore,
 } from "./workspace-store.js";
 import { mkdir, readFile, realpath, stat } from "node:fs/promises";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
-import { createManagedWorktree } from "./git-worktrees.js";
+import {
+  createManagedWorktree,
+  discardRestoredManagedWorktree,
+  ManagedWorktreeError,
+  restoreManagedWorktree,
+  type ManagedWorktreeFeatureError,
+} from "./git-worktrees.js";
 import {
   AccessDeniedError,
   assertAllowedPath,
   isPathInsideRoot,
-  resolveAllowedPath,
-  resolveAllowedRealPath,
+  resolveCanonicalAllowedPath,
+  resolvePathInsideCanonicalRoot,
 } from "./roots.js";
 import {
   loadWorkspaceSkills,
@@ -32,6 +41,7 @@ import {
 import {
   assertCheckoutPathAllowed,
   assertRestoredManagedWorktreePathAllowed,
+  checkoutRoots,
 } from "./workbridge-root-policy.js";
 import {
   discoverInstructionPaths,
@@ -42,6 +52,7 @@ import {
 const MAX_NESTED_INSTRUCTION_FILES = 100;
 const MAX_NESTED_INSTRUCTION_PATH_BYTES = 16 * 1024;
 const MAX_NESTED_INSTRUCTION_DISCOVERY_MS = 2_000;
+const MAX_CACHED_WORKSPACES = 32;
 
 export interface LoadedAgentsFile {
   path: string;
@@ -80,6 +91,7 @@ export interface WorkspaceWorktree {
 export interface Workspace {
   id: string;
   root: string;
+  canonicalRoot: string;
   mode: WorkspaceMode;
   sourceRoot?: string;
   worktree?: WorkspaceWorktree;
@@ -124,6 +136,10 @@ type DirectoryOps = {
 export class WorkspaceRegistry {
   private readonly workspaces = new Map<string, Workspace>();
   private readonly pendingCheckoutOpens = new Map<string, Promise<WorkspaceContext>>();
+  private readonly pendingRestores = new Map<
+    string,
+    Promise<BetterResult<void, ManagedWorktreeFeatureError>>
+  >();
 
   constructor(
     private readonly config: ServerConfig,
@@ -234,6 +250,7 @@ export class WorkspaceRegistry {
     let root: string;
     try {
       root = this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
+      await this.resolveCanonicalWorkspaceRoot(root, session.mode, session.sourceRoot);
       const rootStats = await stat(root);
       if (!rootStats.isDirectory()) return undefined;
     } catch (error) {
@@ -247,16 +264,17 @@ export class WorkspaceRegistry {
       throw error;
     }
 
-    const workspace = this.getWorkspace(binding.workspaceSessionId);
+    const workspace = await this.getWorkspace(binding.workspaceSessionId);
     if (workspace.mode !== "checkout" || workspace.root !== root) return undefined;
     return workspace;
   }
 
   private async conversationProjectKey(input: OpenWorkspaceInput): Promise<string> {
-    const path = (input.mode ?? "checkout") === "worktree"
-      ? assertAllowedPath(input.path, this.config.allowedRoots)
-      : assertCheckoutPathAllowed(input.path, this.config);
-    return canonicalPath(path);
+    if ((input.mode ?? "checkout") === "worktree") {
+      return resolveCanonicalAllowedPath(input.path, process.cwd(), this.config.allowedRoots);
+    }
+    const path = assertCheckoutPathAllowed(input.path, this.config);
+    return resolveCanonicalAllowedPath(path, process.cwd(), checkoutRoots(this.config));
   }
 
   private conversationCheckoutTargetKey(projectKey: string): string {
@@ -280,24 +298,57 @@ export class WorkspaceRegistry {
     };
   }
 
-  getWorkspace(workspaceId: string): Workspace {
+  async getWorkspace(workspaceId: string): Promise<Workspace> {
     const workspace = this.workspaces.get(workspaceId);
     if (workspace) {
-      this.store?.touchSession(workspaceId);
-      return workspace;
+      if (!this.store) {
+        await this.assertWorkspaceRootUnchanged(workspace);
+        this.rememberWorkspace(workspace);
+        return workspace;
+      }
+
+      const cachedSession = this.store.getSessionResult(workspaceId);
+      if (cachedSession.isErr()) throw cachedSession.error;
+      if (cachedSession.value?.status === "active") {
+        await this.assertWorkspaceRootUnchanged(workspace);
+        const touched = this.store.touchSession(workspaceId);
+        if (touched.isErr()) throw touched.error;
+        if (!touched.value) throw unavailableWorkspaceError(workspaceId);
+        this.rememberWorkspace(workspace);
+        return workspace;
+      }
+      this.workspaces.delete(workspaceId);
     }
 
-    const session = this.store?.getSession(workspaceId);
-    if (!session) {
-      throw new Error(
-        `Unknown workspaceId: ${workspaceId}. Open the target project or worktree again and continue with the new workspaceId.`,
-      );
+    let session: WorkspaceSession | undefined;
+    if (this.store) {
+      const sessionLookup = this.store.getSessionResult(workspaceId);
+      if (sessionLookup.isErr()) throw sessionLookup.error;
+      session = sessionLookup.value;
+    }
+    if (session?.status === "pruned") {
+      const restored = await this.ensurePrunedWorkspaceRestored(session);
+      if (restored.isErr()) throw restored.error;
+      if (this.store) {
+        const restoredLookup = this.store.getSessionResult(workspaceId);
+        if (restoredLookup.isErr()) throw restoredLookup.error;
+        session = restoredLookup.value;
+      }
+    }
+    if (!session || session.status !== "active") {
+      throw unavailableWorkspaceError(workspaceId);
     }
 
     const root = this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
+    const canonicalRoot = await this.resolveCanonicalWorkspaceRoot(
+      root,
+      session.mode,
+      session.sourceRoot,
+    );
     const restoredWorkspace: Workspace = {
       id: session.id,
       root,
+      canonicalRoot,
       mode: session.mode,
       sourceRoot: session.sourceRoot,
       worktree:
@@ -315,10 +366,81 @@ export class WorkspaceRegistry {
       agentProfiles: [],
       activatedSkillDirs: new Set(),
     };
-    this.store?.touchSession(workspaceId);
-    this.workspaces.set(restoredWorkspace.id, restoredWorkspace);
+    if (this.store) {
+      const touched = this.store.touchSession(workspaceId);
+      if (touched.isErr()) throw touched.error;
+      if (!touched.value) throw unavailableWorkspaceError(workspaceId);
+    }
+    this.rememberWorkspace(restoredWorkspace);
 
     return restoredWorkspace;
+  }
+
+  private async ensurePrunedWorkspaceRestored(
+    session: WorkspaceSession,
+  ): Promise<BetterResult<void, ManagedWorktreeFeatureError>> {
+    const pending = this.pendingRestores.get(session.id);
+    if (pending) return pending;
+
+    const restore = this.restorePrunedWorkspace(session);
+    this.pendingRestores.set(session.id, restore);
+    try {
+      return await restore;
+    } finally {
+      if (this.pendingRestores.get(session.id) === restore) {
+        this.pendingRestores.delete(session.id);
+      }
+    }
+  }
+
+  private async restorePrunedWorkspace(
+    session: WorkspaceSession,
+  ): Promise<BetterResult<void, ManagedWorktreeFeatureError>> {
+    if (!this.store || session.mode !== "worktree" || !session.managed) {
+      return Result.err(new ManagedWorktreeError({
+        code: "WORKTREE_INVALID_STATE",
+        workspaceId: session.id,
+        operation: "reactivate",
+        message: unavailableWorkspaceError(session.id).message,
+      }));
+    }
+
+    const restored = await restoreManagedWorktree({
+      session,
+      worktreeRoot: this.config.worktreeRoot,
+      allowedRoots: this.config.allowedRoots,
+    });
+    if (restored.isErr()) return restored;
+
+    const reactivated = this.store.reactivateSession(session.id);
+    if (reactivated.isErr() || !reactivated.value) {
+      const discarded = await discardRestoredManagedWorktree({
+        session,
+        worktreeRoot: this.config.worktreeRoot,
+        allowedRoots: this.config.allowedRoots,
+      });
+      if (discarded.isErr()) {
+        return Result.err(new ManagedWorktreeError({
+          code: "WORKTREE_RESTORE_FAILED",
+          workspaceId: session.id,
+          operation: "reactivate",
+          message: `Restored workspace ${session.id}, but its persisted session could not be reactivated and the restored worktree could not be discarded.`,
+          cause: {
+            reactivate: reactivated.isErr() ? reactivated.error : undefined,
+            discard: discarded.error,
+          },
+        }));
+      }
+      if (reactivated.isErr()) return reactivated;
+      return Result.err(new ManagedWorktreeError({
+        code: "WORKTREE_RESTORE_FAILED",
+        workspaceId: session.id,
+        operation: "reactivate",
+        message: `Restored workspace ${session.id}, but its persisted session could not be reactivated.`,
+      }));
+    }
+
+    return Result.ok(undefined);
   }
 
   getWorkspaceStartedAt(workspaceId: string): number | undefined {
@@ -328,16 +450,16 @@ export class WorkspaceRegistry {
     return Number.isFinite(timestamp) ? timestamp : undefined;
   }
 
-  resolvePath(workspace: Workspace, inputPath: string): string {
-    const absolutePath = resolveAllowedPath(inputPath, workspace.root, [workspace.root]);
-    if (!isPathInsideRoot(absolutePath, workspace.root)) {
-      throw new Error(`Path is outside workspace root: ${inputPath}`);
-    }
-
-    return absolutePath;
+  async resolvePath(workspace: Workspace, inputPath: string): Promise<string> {
+    return resolvePathInsideCanonicalRoot(
+      inputPath,
+      workspace.root,
+      workspace.root,
+      workspace.canonicalRoot,
+    );
   }
 
-  resolveReadPath(workspace: Workspace, inputPath: string): WorkspaceReadPath {
+  async resolveReadPath(workspace: Workspace, inputPath: string): Promise<WorkspaceReadPath> {
     const skillRead = resolveSkillReadPath(
       workspace.skills,
       workspace.activatedSkillDirs,
@@ -345,14 +467,18 @@ export class WorkspaceRegistry {
     );
     if (skillRead) {
       return {
-        absolutePath: skillRead.absolutePath,
+        absolutePath: await resolveCanonicalAllowedPath(
+          skillRead.absolutePath,
+          workspace.root,
+          [skillRead.skill.baseDir],
+        ),
         readRoots: [workspace.root, skillRead.skill.baseDir],
         skillRead,
       };
     }
 
     return {
-      absolutePath: this.resolvePath(workspace, inputPath),
+      absolutePath: await this.resolvePath(workspace, inputPath),
       readRoots: [workspace.root],
     };
   }
@@ -367,13 +493,14 @@ export class WorkspaceRegistry {
     workspace: Workspace,
     workingDirectory: string | undefined,
   ): Promise<string> {
-    const directory = workingDirectory ? this.resolvePath(workspace, workingDirectory) : workspace.root;
-    const resolvedDirectory = await resolveAllowedRealPath(directory, workspace.root, [workspace.root]);
-    const metadata = await stat(resolvedDirectory);
+    const directory = workingDirectory
+      ? await this.resolvePath(workspace, workingDirectory)
+      : workspace.canonicalRoot;
+    const metadata = await stat(directory);
     if (!metadata.isDirectory()) {
       throw new Error(`Working directory must be a directory: ${workingDirectory ?? "."}`);
     }
-    return resolvedDirectory;
+    return directory;
   }
 
   private async openCheckoutWorkspace(path: string): Promise<WorkspaceContext> {
@@ -383,7 +510,12 @@ export class WorkspaceRegistry {
       throw new Error(`Workspace root must be a directory: ${path}`);
     }
 
-    return this.createWorkspaceContext({ root, mode: "checkout" });
+    const canonicalRoot = await resolveCanonicalAllowedPath(
+      root,
+      process.cwd(),
+      checkoutRoots(this.config),
+    );
+    return this.createWorkspaceContext({ root, canonicalRoot, mode: "checkout" });
   }
 
   private async openWorktreeWorkspace(path: string, baseRef: string | undefined): Promise<WorkspaceContext> {
@@ -392,9 +524,20 @@ export class WorkspaceRegistry {
       baseRef,
       config: this.config,
     });
+    await resolveCanonicalAllowedPath(
+      worktree.sourceRoot,
+      process.cwd(),
+      this.config.allowedRoots,
+    );
+    const canonicalRoot = await resolveCanonicalAllowedPath(
+      worktree.path,
+      process.cwd(),
+      [this.config.worktreeRoot],
+    );
 
     return this.createWorkspaceContext({
       root: worktree.path,
+      canonicalRoot,
       mode: "worktree",
       sourceRoot: worktree.sourceRoot,
       worktree,
@@ -403,6 +546,7 @@ export class WorkspaceRegistry {
 
   private async createWorkspaceContext(input: {
     root: string;
+    canonicalRoot: string;
     mode: WorkspaceMode;
     sourceRoot?: string;
     worktree?: WorkspaceWorktree;
@@ -410,6 +554,7 @@ export class WorkspaceRegistry {
     const workspace: Workspace = {
       id: `ws_${randomBytes(5).toString("hex")}`,
       root: input.root,
+      canonicalRoot: input.canonicalRoot,
       mode: input.mode,
       sourceRoot: input.sourceRoot,
       worktree: input.worktree,
@@ -427,7 +572,7 @@ export class WorkspaceRegistry {
       baseSha: workspace.worktree?.baseSha,
       managed: workspace.worktree?.managed,
     });
-    this.workspaces.set(workspace.id, workspace);
+    this.rememberWorkspace(workspace);
     const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
     const snapshot = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
     workspace.instructionSnapshot = snapshot;
@@ -440,6 +585,18 @@ export class WorkspaceRegistry {
       workspaceReused: false,
       includeBootstrapContext: true,
     };
+  }
+
+  private rememberWorkspace(workspace: Workspace): void {
+    this.workspaces.delete(workspace.id);
+    this.workspaces.set(workspace.id, workspace);
+
+    if (!this.store) return;
+    while (this.workspaces.size > MAX_CACHED_WORKSPACES) {
+      const oldestWorkspaceId = this.workspaces.keys().next().value as string | undefined;
+      if (!oldestWorkspaceId) break;
+      this.workspaces.delete(oldestWorkspaceId);
+    }
   }
 
   private loadSkillsForWorkspace(root: string): Pick<Workspace, "skills" | "skillDiagnostics"> {
@@ -460,6 +617,49 @@ export class WorkspaceRegistry {
     }
 
     return assertCheckoutPathAllowed(root, this.config);
+  }
+
+  private async resolveCanonicalWorkspaceRoot(
+    root: string,
+    mode: WorkspaceMode,
+    sourceRoot: string | undefined,
+  ): Promise<string> {
+    if (mode === "worktree") {
+      if (!sourceRoot) {
+        throw new Error(`Stored worktree workspace is missing sourceRoot: ${root}`);
+      }
+      await resolveCanonicalAllowedPath(sourceRoot, process.cwd(), this.config.allowedRoots);
+      const legacyWorktreeRoot = join(homedir(), ".devspace", "worktrees");
+      const logicalRoot = assertRestoredManagedWorktreePathAllowed(
+        root,
+        this.config.worktreeRoot,
+        legacyWorktreeRoot,
+      );
+      return resolveCanonicalAllowedPath(
+        logicalRoot,
+        process.cwd(),
+        [this.config.worktreeRoot, legacyWorktreeRoot],
+      );
+    }
+
+    const logicalRoot = assertCheckoutPathAllowed(root, this.config);
+    return resolveCanonicalAllowedPath(
+      logicalRoot,
+      process.cwd(),
+      checkoutRoots(this.config),
+    );
+  }
+
+  private async assertWorkspaceRootUnchanged(workspace: Workspace): Promise<void> {
+    let currentRoot: string;
+    try {
+      currentRoot = await realpath(workspace.root);
+    } catch {
+      throw new AccessDeniedError(`Workspace root is no longer accessible: ${workspace.root}`);
+    }
+    if (currentRoot !== workspace.canonicalRoot) {
+      throw new AccessDeniedError(`Workspace root changed after it was opened: ${workspace.root}`);
+    }
   }
 
   private async loadInitialAgentsFiles(root: string): Promise<LoadedAgentsFile[]> {
@@ -547,6 +747,12 @@ async function canonicalPath(path: string): Promise<string> {
       candidate = parent;
     }
   }
+}
+
+function unavailableWorkspaceError(workspaceId: string): Error {
+  return new Error(
+    `Unknown workspaceId: ${workspaceId}. Open the target project or worktree again and continue with the new workspaceId.`,
+  );
 }
 
 export async function ensureCheckoutWorkspaceRoot(

@@ -3,13 +3,20 @@ import {
   type ServerContext,
   type ServerOptions,
 } from "@modelcontextprotocol/server";
+import type { McpServer as LegacyMcpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Implementation as LegacyImplementation } from "@modelcontextprotocol/sdk/types.js";
-import type { McpToolCatalogRegistrar } from "./mcp-tool-catalog.js";
 
-interface ModernMcpServerAdapter {
+export type McpRegistrationTarget = Pick<
+  LegacyMcpServer,
+  "registerTool" | "registerResource"
+>;
+
+export interface ModernMcpServerAdapter {
   server: McpServer;
-  registerTool: McpToolCatalogRegistrar;
+  registrationTarget: McpRegistrationTarget;
 }
+
+type RegistrationReplay = (target: McpRegistrationTarget) => void;
 
 type ModernRegisterTool = (
   name: string,
@@ -17,33 +24,84 @@ type ModernRegisterTool = (
   handler: (input: unknown, context: ServerContext) => unknown,
 ) => unknown;
 
+type ModernRegisterResource = (...args: unknown[]) => unknown;
+
 export function createModernMcpServerAdapter(
   serverInfo: LegacyImplementation,
   options?: ServerOptions,
 ): ModernMcpServerAdapter {
   const server = new McpServer(serverInfo, options);
   const registerModernTool = server.registerTool.bind(server) as unknown as ModernRegisterTool;
-  const registerTool: McpToolCatalogRegistrar = (name, definition, handler) => registerModernTool(
-    name,
-    definition as unknown as Record<string, unknown>,
-    async (input, context) => (handler as (
-      toolInput: unknown,
-      extra: Record<string, unknown>,
-    ) => unknown)(input, legacyToolHandlerExtra(context)),
-  );
+  const registerModernResource = server.registerResource.bind(server) as unknown as ModernRegisterResource;
+  const registrationTarget: McpRegistrationTarget = {
+    registerTool: ((
+      name: string,
+      definition: Record<string, unknown>,
+      handler: (input: unknown, extra: Record<string, unknown>) => unknown,
+    ) => registerModernTool(
+      name,
+      definition,
+      async (input, context) => handler(input, legacyToolHandlerExtra(context)),
+    )) as LegacyMcpServer["registerTool"],
+    registerResource: ((...args: unknown[]) => {
+      const callback = args.at(-1) as (...callbackArgs: unknown[]) => unknown;
+      return registerModernResource(
+        ...args.slice(0, -1),
+        (...callbackArgs: unknown[]) => {
+          const context = callbackArgs.at(-1) as ServerContext;
+          return callback(
+            ...callbackArgs.slice(0, -1),
+            legacyToolHandlerExtra(context),
+          );
+        },
+      );
+    }) as unknown as LegacyMcpServer["registerResource"],
+  };
 
   return {
     server,
-    registerTool,
+    registrationTarget,
+  };
+}
+
+export function compileMcpRegistrationSurface(
+  registerSurface: (target: McpRegistrationTarget) => void,
+): (target: McpRegistrationTarget) => void {
+  const registrations: RegistrationReplay[] = [];
+  const recordingTarget: McpRegistrationTarget = {
+    registerTool: ((...args: unknown[]) => {
+      registrations.push((target) => {
+        (target.registerTool as (...callArgs: unknown[]) => unknown)(...args);
+      });
+    }) as unknown as McpRegistrationTarget["registerTool"],
+    registerResource: ((...args: unknown[]) => {
+      registrations.push((target) => {
+        (target.registerResource as (...callArgs: unknown[]) => unknown)(...args);
+      });
+    }) as unknown as McpRegistrationTarget["registerResource"],
+  };
+
+  registerSurface(recordingTarget);
+  const compiled = Object.freeze(registrations.slice());
+  return (target) => {
+    for (const replay of compiled) replay(target);
+  };
+}
+
+export function modernMcpAdapterErrorLogFields(error: Error): Record<string, unknown> {
+  const cause = error.cause;
+  return {
+    error: error.message,
+    errorName: error.name,
+    ...(cause === undefined ? {} : {
+      cause: cause instanceof Error
+        ? { name: cause.name, message: cause.message }
+        : { name: typeof cause, message: String(cause) },
+    }),
   };
 }
 
 function legacyToolHandlerExtra(context: ServerContext): Record<string, unknown> {
-  const sendRelatedRequest = context.mcpReq.send as unknown as (
-    request: unknown,
-    resultSchema: unknown,
-    options?: unknown,
-  ) => Promise<unknown>;
   return {
     signal: context.mcpReq.signal,
     authInfo: context.http?.authInfo,
@@ -52,6 +110,6 @@ function legacyToolHandlerExtra(context: ServerContext): Record<string, unknown>
     requestId: context.mcpReq.id,
     requestInfo: context.http?.req,
     sendNotification: context.mcpReq.notify,
-    sendRequest: sendRelatedRequest,
+    sendRequest: context.mcpReq.send,
   };
 }

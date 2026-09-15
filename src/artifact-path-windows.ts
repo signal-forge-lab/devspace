@@ -1,7 +1,7 @@
-import { isAbsolute } from "node:path";
+import { win32 } from "node:path";
 
 const WINDOWS_INVALID_NAME_CHARS = /[<>"|?*]/u;
-const WINDOWS_DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]|CONIN\$|CONOUT\$)$/iu;
+const WINDOWS_DEVICE_NAME = /^(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/iu;
 
 export interface SafeWindowsArtifactPath {
   path: string;
@@ -9,13 +9,15 @@ export interface SafeWindowsArtifactPath {
   name: string;
 }
 
-export function parseSafeWindowsArtifactRelativePath(value: string): SafeWindowsArtifactPath | undefined {
+export function parseSafeWindowsArtifactRelativePath(
+  value: string,
+): SafeWindowsArtifactPath | undefined {
   if (
     !value
     || /[\u0000-\u001f\u007f]/u.test(value)
     || /^[\\/]/u.test(value)
     || /^[A-Za-z]:/u.test(value)
-    || isAbsolute(value)
+    || win32.isAbsolute(value)
     || value.endsWith("\\")
     || value.endsWith("/")
     || value.includes(":")

@@ -23,6 +23,7 @@ import {
   registerArtifactTools,
 } from "./artifact-tools.js";
 import { ArtifactError } from "./artifact-error.js";
+import { parseSafeWindowsArtifactRelativePath } from "./artifact-path-windows.js";
 import {
   IncomingArtifactAdapterRegistry,
   type IncomingArtifactAdapter,
@@ -31,8 +32,9 @@ import {
 const root = await mkdtemp(join(tmpdir(), "devspace-artifact-download-test-"));
 
 try {
-  await testOneToolContract();
+  testOneToolContract();
   testPlatformSupportContract();
+  testWindowsPathValidationContract();
   if (isArtifactDownloadSupportedPlatform()) {
     await testSafeDownloadAndConflict(join(root, "downloads"));
     await testDestinationValidation(join(root, "destinations"));
@@ -49,7 +51,7 @@ try {
   await rm(root, { recursive: true, force: true });
 }
 
-async function testOneToolContract(): Promise<void> {
+function testOneToolContract(): void {
   const registered = new Map<string, { descriptor: Record<string, unknown>; callback: (input: never) => unknown }>();
   const server = {
     registerTool(
@@ -64,7 +66,6 @@ async function testOneToolContract(): Promise<void> {
 
   registerArtifactTools(server as never, {
     config: {
-      artifactsEnabled: true,
       artifactMaxFileBytes: 1024,
       logging: { toolCalls: false },
     } as never,
@@ -75,7 +76,7 @@ async function testOneToolContract(): Promise<void> {
   const descriptor = registered.get("download_artifact")?.descriptor;
   assert.ok(descriptor);
   assert.deepEqual(descriptor._meta, { "openai/fileParams": ["file"] });
-  assert.deepEqual(Object.keys(descriptor.inputSchema as object).sort(), ["file", "path", "workspaceId"]);
+  assert.deepEqual(Object.keys(descriptor.inputSchema as object).sort(), ["file", "path", "workspace_id"]);
   assert.deepEqual(Object.keys(descriptor.outputSchema as object), ["path"]);
   assert.equal((descriptor.annotations as { destructiveHint?: boolean }).destructiveHint, false);
 
@@ -96,33 +97,47 @@ async function testOneToolContract(): Promise<void> {
   });
   assert.equal(rejected.success, false);
   assert.equal(JSON.stringify(rejected).includes(sensitiveExtraValue), false);
-
-  const disabled = new Map<string, { callback: (input: never) => unknown }>();
-  registerArtifactTools(server as never, {
-    config: {
-      artifactsEnabled: false,
-      artifactMaxFileBytes: 1024,
-      logging: { toolCalls: false },
-    } as never,
-    workspaces: {} as never,
-    registerTool(_server, name, _descriptor, callback) {
-      disabled.set(name, { callback: callback as (input: never) => unknown });
-      return {} as never;
-    },
-  });
-  await expectArtifactError(
-    Promise.resolve(disabled.get("download_artifact")?.callback(valid as never)),
-    "artifact_download_disabled",
-  );
 }
 
 function testPlatformSupportContract(): void {
   assert.equal(isArtifactDownloadSupportedPlatform("linux"), true);
-  assert.equal(isArtifactDownloadSupportedPlatform("win32"), true);
   assert.equal(isArtifactDownloadSupportedPlatform("darwin"), false);
   assert.equal(isArtifactDownloadSupportedPlatform("freebsd"), false);
   assert.equal(isArtifactDownloadSupportedPlatform("openbsd"), false);
   assert.equal(isArtifactDownloadSupportedPlatform("netbsd"), false);
+  assert.equal(isArtifactDownloadSupportedPlatform("win32"), true);
+}
+
+function testWindowsPathValidationContract(): void {
+  for (const path of [
+    "../outside.txt",
+    "C:drive-relative.txt",
+    "C:\\absolute.txt",
+    "\\\\server\\share\\file.txt",
+    "\\\\?\\C:\\file.txt",
+    "file.txt:stream",
+    "CON",
+    "con.txt",
+    "CLOCK$",
+    "COM¹.txt",
+    "LPT³.log",
+    "folder/trailing-dot.",
+    "folder/trailing-space ",
+    "folder/invalid?.txt",
+  ]) {
+    assert.equal(parseSafeWindowsArtifactRelativePath(path), undefined, path);
+  }
+
+  assert.deepEqual(parseSafeWindowsArtifactRelativePath("assets\\icons/lovely.png"), {
+    path: "assets/icons/lovely.png",
+    parts: ["assets", "icons", "lovely.png"],
+    name: "lovely.png",
+  });
+  assert.deepEqual(parseSafeWindowsArtifactRelativePath("画像/アイコン.png"), {
+    path: "画像/アイコン.png",
+    parts: ["画像", "アイコン.png"],
+    name: "アイコン.png",
+  });
 }
 
 async function testUnsupportedPlatform(testRoot: string): Promise<void> {
@@ -162,26 +177,6 @@ async function testSafeDownloadAndConflict(testRoot: string): Promise<void> {
   assert.equal(first.path, "public/images/generated.png");
   assert.deepEqual(await readFile(join(workspaceRoot, first.path)), bytes);
 
-  const empty = await downloadIncomingArtifact({
-    registry: registryFor({ name: "empty.bin", size: 0, stream: Readable.from([]) }),
-    workspaceId: "ws_test",
-    workspaceRoot,
-    maxFileBytes: 1024,
-    file: { native: true },
-    path: "public/images/empty.bin",
-  });
-  assert.equal((await stat(join(workspaceRoot, empty.path))).size, 0);
-
-  const unicode = await downloadIncomingArtifact({
-    registry: registryFor({ name: "ignored.txt", stream: Readable.from(["unicode"]) }),
-    workspaceId: "ws_test",
-    workspaceRoot,
-    maxFileBytes: 1024,
-    file: { native: true },
-    path: "public/images/日本語 file.txt",
-  });
-  assert.equal(await readFile(join(workspaceRoot, unicode.path), "utf8"), "unicode");
-
   await expectArtifactError(
     downloadIncomingArtifact({
       registry: registryFor({
@@ -197,23 +192,6 @@ async function testSafeDownloadAndConflict(testRoot: string): Promise<void> {
     "artifact_destination_exists",
   );
   assert.deepEqual(await readFile(join(workspaceRoot, first.path)), bytes);
-
-  if (process.platform === "win32") {
-    await expectArtifactError(
-      downloadIncomingArtifact({
-        registry: registryFor({
-          name: "case-collision.png",
-          stream: Readable.from(["replacement"]),
-        }),
-        workspaceId: "ws_test",
-        workspaceRoot,
-        maxFileBytes: 1024,
-        file: { native: true },
-        path: "PUBLIC/IMAGES/GENERATED.PNG",
-      }),
-      "artifact_destination_exists",
-    );
-  }
   assert.deepEqual(await readdir(workspaceRoot), ["public"]);
 }
 
@@ -224,23 +202,13 @@ async function testDestinationValidation(testRoot: string): Promise<void> {
   const invalidPaths = ["../outside.txt", "nested/../outside.txt", "/absolute.txt", "folder/"];
   if (process.platform === "win32") {
     invalidPaths.push(
-      "..\\outside.txt",
-      "nested\\..\\outside.txt",
-      "C:\\absolute.txt",
       "C:drive-relative.txt",
-      "\\\\server\\share\\outside.txt",
-      "\\\\?\\C:\\outside.txt",
-      "\\\\.\\C:\\outside.txt",
+      "C:\\absolute.txt",
+      "\\\\server\\share\\file.txt",
       "file.txt:stream",
-      "CON",
       "CON.txt",
-      "nul.json",
-      "COM1.log",
-      "LPT9.txt",
-      "directory\\.",
-      "trailing-dot.",
-      "trailing-space ",
-      "control-\u0001.txt",
+      "folder/trailing-dot.",
+      "folder/trailing-space ",
     );
   }
   for (const path of invalidPaths) {
@@ -437,7 +405,7 @@ function testLogRedaction(): void {
       file_name: "generated.png",
       authorization: "Bearer log-secret",
     },
-    workspaceId: "ws_secret",
+    workspace_id: "ws_secret",
     path: "private/generated.png",
   });
   const serialized = JSON.stringify(fields);

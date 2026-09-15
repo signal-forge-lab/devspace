@@ -39,16 +39,13 @@ parents are rejected.
 
 Downloads are streamed under `artifacts.maxFileBytes` and published without
 overwriting an existing destination. Linux uses descriptor-anchored directory
-operations and creates the staged file with owner-only POSIX permissions.
-Windows uses the same source validation, streaming, size, and hash pipeline with
-Windows-specific path validation, link/junction checks, same-directory partials,
-and no-clobber publication. Windows files inherit the destination directory's
-ACL; POSIX `0600` semantics are not claimed there.
+operations. Windows pins each destination directory with native handles that
+reject reparse points and prevent rename/replacement while the transfer is in
+progress. macOS and BSD remain unsupported.
 
-The Node-only Windows path performs repeated identity and canonical-path checks
-around path-based filesystem operations, but it does not claim the same
-TOCTOU-resistant guarantee as the Linux descriptor-anchored implementation.
-macOS and BSD remain unsupported.
+On POSIX filesystems the partial is created with mode `0600`. Windows file
+permissions follow the destination directory's ACL inheritance rather than
+POSIX mode bits.
 
 ## Publish a small workspace file
 

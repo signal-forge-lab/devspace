@@ -1,6 +1,7 @@
 node_modules/
 dist/
 releases/
+.devspace-dev/
 .codex/
 .devspace/
 logs/

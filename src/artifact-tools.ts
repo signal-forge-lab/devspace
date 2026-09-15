@@ -14,10 +14,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { ArtifactError } from "./artifact-error.js";
-import {
-  normalizeWindowsArtifactDestination,
-  prepareWindowsArtifactDestinationDirectory,
-} from "./artifact-destination-windows.js";
+import { parseSafeWindowsArtifactRelativePath } from "./artifact-path-windows.js";
 import type { ServerConfig } from "./config.js";
 import {
   describeIncomingArtifactValue,
@@ -54,7 +51,6 @@ export interface ArtifactToolRegistrationOptions {
   config: ServerConfig;
   workspaces: WorkspaceRegistry;
   incomingArtifactAdapters?: readonly IncomingArtifactAdapter[];
-  registerTool?: typeof registerAppTool;
 }
 
 export interface DownloadIncomingArtifactInput {
@@ -78,7 +74,6 @@ export function isArtifactDownloadSupportedPlatform(
 interface SecureDestinationDirectory {
   handle: FileHandle;
   anchorPath: string;
-  validate?(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -89,29 +84,28 @@ interface ArtifactDestination {
 }
 
 export function registerArtifactTools(
-  server: McpServer,
+  server: Pick<McpServer, "registerTool">,
   {
     config,
     workspaces,
     incomingArtifactAdapters = [],
-    registerTool = registerAppTool,
   }: ArtifactToolRegistrationOptions,
 ): void {
   const incomingRegistry = new IncomingArtifactAdapterRegistry(incomingArtifactAdapters);
 
-  registerTool(
+  registerAppTool(
     server,
     "download_artifact",
     {
       title: "Download attached or generated file",
       description:
-        "Stream one MCP-host-provided native file to a requested relative path inside a workspace. Existing destinations, arbitrary URLs, absolute paths, traversal, symlinked parents, source filesystem paths, and malformed file objects are rejected.",
+        "Save an attached or generated file to a relative path inside a workspace. The destination must not already exist.",
       inputSchema: {
         file: openAIFileReferenceInputSchema.describe(
-          "Native file value authorized and supplied by the MCP host.",
+          "Attached or generated file to save.",
         ),
-        workspaceId: z.string().min(1).describe(
-          "Workspace to use. Reuse the current project's workspaceId.",
+        workspace_id: z.string().min(1).describe(
+          "Workspace to use. Reuse the current project's workspace_id.",
         ),
         path: z.string().min(1).describe(
           "Relative destination path inside the selected workspace. The destination must not already exist.",
@@ -124,13 +118,7 @@ export function registerArtifactTools(
       annotations: ARTIFACT_WRITE_ANNOTATIONS,
     },
     async (input) => executeArtifactTool(config, input, async () => {
-      if (!config.artifactsEnabled) {
-        throw new ArtifactError(
-          "artifact_download_disabled",
-          "Native file download is disabled by configuration.",
-        );
-      }
-      const workspace = workspaces.getWorkspace(input.workspaceId);
+      const workspace = await workspaces.getWorkspace(input.workspace_id);
       const downloaded = await downloadIncomingArtifact({
         registry: incomingRegistry,
         workspaceId: workspace.id,
@@ -174,7 +162,7 @@ export async function downloadIncomingArtifact({
   if (!isArtifactDownloadSupportedPlatform()) {
     throw new ArtifactError(
       "artifact_platform_unsupported",
-      "Native file download requires descriptor-anchored directory operations on this platform.",
+      "Native file download requires secure platform filesystem primitives.",
     );
   }
   if (!Number.isSafeInteger(maxFileBytes) || maxFileBytes < 1) {
@@ -206,6 +194,9 @@ export async function downloadIncomingArtifact({
     }
 
     if (process.platform === "win32") {
+      const { prepareWindowsArtifactDestinationDirectory } = await import(
+        "./artifact-destination-windows.js"
+      );
       destinationDirectory = await prepareWindowsArtifactDestinationDirectory(
         workspaceRoot,
         destination.parentParts,
@@ -222,7 +213,6 @@ export async function downloadIncomingArtifact({
       );
     }
     await cleanupStalePartials(destinationDirectory);
-    await assertDestinationDirectorySafe(destinationDirectory);
 
     partialPath = join(
       destinationDirectory.anchorPath,
@@ -233,7 +223,6 @@ export async function downloadIncomingArtifact({
       fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW,
       0o600,
     );
-    await assertDestinationDirectorySafe(destinationDirectory);
 
     const hash = createHash("sha256");
     let size = 0;
@@ -314,7 +303,7 @@ export function artifactToolLogFields(
     fileProvided: input.file !== undefined,
     fileReferenceShape: describeIncomingArtifactValue(input.file),
     downloadUrlHostname: incomingFileDownloadHostname(input.file),
-    workspaceId: input.workspaceId,
+    workspaceId: input.workspace_id,
     path: input.path,
   };
 }
@@ -391,7 +380,7 @@ async function assertDirectoryHandle(handle: FileHandle): Promise<void> {
 }
 
 function descriptorDirectoryPath(handle: FileHandle): string {
-  if (isArtifactDownloadSupportedPlatform()) return `/proc/self/fd/${handle.fd}`;
+  if (process.platform === "linux") return `/proc/self/fd/${handle.fd}`;
   throw new ArtifactError(
     "artifact_platform_unsupported",
     "Native file download requires descriptor-anchored directory operations on this platform.",
@@ -400,8 +389,20 @@ function descriptorDirectoryPath(handle: FileHandle): string {
 
 function normalizeArtifactDestination(value: string): ArtifactDestination {
   if (process.platform === "win32") {
-    return normalizeWindowsArtifactDestination(value);
+    const parsed = parseSafeWindowsArtifactRelativePath(value);
+    if (!parsed) {
+      throw new ArtifactError(
+        "artifact_destination_invalid",
+        "Artifact destination must be a safe relative Windows file path inside the workspace.",
+      );
+    }
+    return {
+      path: parsed.path,
+      parentParts: parsed.parts.slice(0, -1),
+      name: parsed.name,
+    };
   }
+
   const rawParts = value.split(sep);
   if (
     !value
@@ -509,12 +510,11 @@ async function publishDestination(
   handle: FileHandle,
   publishLink: typeof link,
 ): Promise<void> {
-  await assertDestinationDirectorySafe(directory);
+  await assertDirectoryHandle(directory.handle);
   const candidate = join(directory.anchorPath, filename);
   try {
     await publishLink(partialPath, candidate);
     assertPublishedArtifactEntry(await lstat(candidate), writtenEntry);
-    await assertDestinationDirectorySafe(directory);
   } catch (error) {
     if (isNodeError(error) && error.code === "EEXIST") {
       throw new ArtifactError(
@@ -550,7 +550,7 @@ function assertPublishedArtifactEntry(
 async function cleanupStalePartials(
   directory: SecureDestinationDirectory,
 ): Promise<void> {
-  await assertDestinationDirectorySafe(directory);
+  await assertDirectoryHandle(directory.handle);
   const entries = await readdir(directory.anchorPath, { withFileTypes: true });
   let inspected = 0;
   const cutoff = Date.now() - STALE_PARTIAL_AGE_MS;
@@ -573,13 +573,6 @@ async function cleanupStalePartials(
     ) continue;
     await unlink(path).catch(() => undefined);
   }
-}
-
-async function assertDestinationDirectorySafe(
-  directory: SecureDestinationDirectory,
-): Promise<void> {
-  await assertDirectoryHandle(directory.handle);
-  await directory.validate?.();
 }
 
 async function writeAll(

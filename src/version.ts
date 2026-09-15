@@ -7,6 +7,7 @@ const packageJson = require("../package.json") as {
 };
 
 export const PACKAGE_VERSION = readRequiredString(packageJson.version, "package version");
+export const DEVSPACE_VERSION = PACKAGE_VERSION;
 export const SUPPORTED_NODE_RANGE = readRequiredString(packageJson.engines?.node, "package engines.node");
 
 function readRequiredString(value: unknown, label: string): string {

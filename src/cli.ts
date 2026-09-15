@@ -26,6 +26,7 @@ import {
 import { createLocalAgentClient } from "./local-agent-client.js";
 import { toAgentErrorPayload, type LocalAgentError } from "./local-agent-errors.js";
 import {
+  formatAgentCommandError,
   formatAgentObservation,
   formatAgentReceipt,
   formatAgentSummary,
@@ -58,6 +59,7 @@ import { SoftPauseController } from "./soft-pause.js";
 import { registerMonitorControlRoutes } from "./monitor-control.js";
 import { PACKAGE_VERSION, SUPPORTED_NODE_RANGE } from "./version.js";
 import { errorLogFields, logEvent } from "./logger.js";
+import { pruneStaleManagedWorktrees } from "./worktree-prune.js";
 import {
   WORKBRIDGE_EXTENSION_TOOL_NAMES,
   WORKBRIDGE_REVIEW_TOOL_NAME,
@@ -75,6 +77,7 @@ type Command =
   | "init"
   | "doctor"
   | "config"
+  | "worktrees"
   | "agents"
   | "show-changes"
   | "help"
@@ -108,6 +111,9 @@ async function main(argv: string[]): Promise<void> {
     case "config":
       runConfigCommand(args);
       return;
+    case "worktrees":
+      await runWorktreesCommand(args);
+      return;
     case "agents":
       await runAgentsCommand(args);
       return;
@@ -129,6 +135,7 @@ function normalizeCommand(command: string | undefined): Command {
     command === "init"
     || command === "doctor"
     || command === "config"
+    || command === "worktrees"
     || command === "agents"
     || command === "show-changes"
   ) return command;
@@ -471,6 +478,35 @@ function runConfigCommand(args: string[]): void {
   console.log(`Updated ${files.configPath}`);
 }
 
+async function runWorktreesCommand(args: string[]): Promise<void> {
+  const [subcommand, ...extra] = args;
+  if (subcommand !== "prune" || extra.length > 0) {
+    throw new Error("Usage: devspace worktrees prune");
+  }
+
+  const cleanup = await pruneStaleManagedWorktrees(loadConfig());
+  if (cleanup.isErr()) {
+    console.warn(`Failed to prune managed worktrees: ${cleanup.error.message}`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const result = cleanup.value;
+  const preserved = result.removed.filter((entry) => entry.recoveryRef).length;
+  console.log(`Pruned ${result.removed.length} stale managed worktree${result.removed.length === 1 ? "" : "s"}.`);
+  if (preserved > 0) console.log(`Preserved ${preserved} recovery ref${preserved === 1 ? "" : "s"}.`);
+  if (result.missing.length > 0) {
+    console.log(`Cleared ${result.missing.length} missing worktree session${result.missing.length === 1 ? "" : "s"}.`);
+  }
+  if (result.skipped.length > 0) {
+    console.log(`Skipped ${result.skipped.length} worktree${result.skipped.length === 1 ? "" : "s"} with untracked files.`);
+  }
+  for (const failure of result.failed) {
+    console.warn(`Failed to prune ${failure.workspaceId}: ${failure.error.message}`);
+  }
+  if (result.failed.length > 0) process.exitCode = 1;
+}
+
 function printHelp(): void {
   console.log(
     [
@@ -483,12 +519,14 @@ function printHelp(): void {
       "  devspace doctor          Show config, runtime, and native dependency status",
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
+      "  devspace worktrees prune Prune managed worktrees unused for 3 days",
       ...WORKBRIDGE_CLI_HELP_LINES,
       "  devspace show-changes <review-ref> [--json]",
       "  devspace agents ls       List subagent sessions",
       "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] <prompt>",
       "  devspace agents continue <id> [--model <model>] [--effort <level>] <prompt>",
-      "  devspace agents show <id>",
+      "  devspace agents show <id> [--json]",
+      "  devspace agents wait <id>... [--timeout <seconds>] [--json]",
       "  devspace agents daemon <status|stop|logs>",
       "  devspace -v, --version   Print the installed version",
       "",
@@ -522,19 +560,22 @@ async function runAgentsCommand(args: string[]): Promise<void> {
   switch (subcommand) {
     case "ls":
     case "list":
-      await runAgentsList(commandArgs, json);
+      await runAgentWorkflowCommand(json, () => runAgentsList(commandArgs, json));
       return;
     case "run":
-      await runAgentsRun(commandArgs, json);
+      await runAgentWorkflowCommand(json, () => runAgentsRun(commandArgs, json));
       return;
     case "continue":
-      await runAgentsContinue(commandArgs, json);
+      await runAgentWorkflowCommand(json, () => runAgentsContinue(commandArgs, json));
       return;
     case "show":
-      await runAgentsShow(commandArgs, json);
+      await runAgentWorkflowCommand(json, () => runAgentsShow(commandArgs, json));
+      return;
+    case "wait":
+      await runAgentWorkflowCommand(json, () => runAgentsWait(commandArgs, json));
       return;
     case "targets":
-      await runAgentsTargets(commandArgs, json);
+      await runAgentWorkflowCommand(json, () => runAgentsTargets(commandArgs, json));
       return;
     case "daemon":
       await runAgentsDaemon(commandArgs, json);
@@ -546,7 +587,7 @@ async function runAgentsCommand(args: string[]): Promise<void> {
       printAgentsHelp();
       return;
     default:
-      throw new Error(`Unknown agents command: ${subcommand}`);
+      writeAgentWorkflowError(`Unknown agents command: ${subcommand}`, json);
   }
 }
 
@@ -570,7 +611,7 @@ async function runAgentsList(args: string[], json: boolean): Promise<void> {
   const config = loadConfig();
   const client = createLocalAgentClient(config);
   const result = await client.list(resolveCliWorkspaceContext(config.allowedRoots));
-  const agents = presentAgentResult(result, json);
+  const agents = presentAgentWorkflowResult(result, json);
   if (!agents) return;
 
   const summaries = agents.map(presentAgentSummary);
@@ -579,14 +620,7 @@ async function runAgentsList(args: string[], json: boolean): Promise<void> {
     return;
   }
 
-  if (agents.length === 0) {
-    console.log("No subagent sessions found for this workspace.");
-    return;
-  }
-
-  for (const summary of summaries) {
-    console.log(formatAgentSummary(summary));
-  }
+  printAgentXml(summaries.map(formatAgentSummary).join("\n"));
 }
 
 async function runAgentsRun(args: string[], json: boolean): Promise<void> {
@@ -602,14 +636,14 @@ async function runAgentsRun(args: string[], json: boolean): Promise<void> {
     model: parsed.model,
     effort: parsed.effort,
   });
-  const record = presentAgentResult(result, json);
+  const record = presentAgentWorkflowResult(result, json);
   if (!record) return;
   const receipt = presentAgentReceipt(record);
   if (json) {
     printJson(receipt);
     return;
   }
-  console.log(formatAgentReceipt(receipt));
+  printAgentXml(formatAgentReceipt(receipt));
 }
 
 async function runAgentsContinue(args: string[], json: boolean): Promise<void> {
@@ -621,14 +655,14 @@ async function runAgentsContinue(args: string[], json: boolean): Promise<void> {
     model: parsed.model,
     effort: parsed.effort,
   }, scope);
-  const record = presentAgentResult(result, json);
+  const record = presentAgentWorkflowResult(result, json);
   if (!record) return;
   const receipt = presentAgentReceipt(record);
   if (json) {
     printJson(receipt);
     return;
   }
-  console.log(formatAgentReceipt(receipt));
+  printAgentXml(formatAgentReceipt(receipt));
 }
 
 async function runAgentsShow(args: string[], json: boolean): Promise<void> {
@@ -639,20 +673,60 @@ async function runAgentsShow(args: string[], json: boolean): Promise<void> {
   const client = createLocalAgentClient(config);
   const scope = resolveCliWorkspaceContext(config.allowedRoots);
   const initial = await client.get(id, scope);
-  let record = presentAgentResult(initial, json);
+  const record = presentAgentWorkflowResult(initial, json);
   if (!record) return;
-
-  const deadline = Date.now() + 15_000;
-  while ((record.status === "starting" || record.status === "running") && Date.now() < deadline) {
-    await sleep(500);
-    const refreshed = presentAgentResult(await client.get(id, scope), json);
-    if (!refreshed) return;
-    record = refreshed;
-  }
 
   const observation = presentAgentObservation(record);
   if (json) printJson(observation);
-  else console.log(formatAgentObservation(observation));
+  else printAgentXml(formatAgentObservation(observation));
+}
+
+async function runAgentsWait(args: string[], json: boolean): Promise<void> {
+  const { ids, timeoutMs } = parseAgentsWaitArgs(args);
+  const config = loadConfig();
+  const client = createLocalAgentClient(config);
+  const scope = resolveCliWorkspaceContext(config.allowedRoots);
+  const results = presentAgentWorkflowResult(await client.wait(ids, scope, timeoutMs), json);
+  if (!results) return;
+  if (json) {
+    printJson(results);
+    return;
+  }
+  printAgentXml(results.map(formatAgentObservation).join("\n"));
+}
+
+function parseAgentsWaitArgs(args: string[]): { ids: string[]; timeoutMs?: number } {
+  const ids: string[] = [];
+  let timeoutMs: number | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const argument = args[index]!;
+    if (argument === "--timeout") {
+      timeoutMs = parseAgentWaitTimeout(args[index + 1]);
+      index += 1;
+      continue;
+    }
+    if (argument.startsWith("--timeout=")) {
+      timeoutMs = parseAgentWaitTimeout(argument.slice("--timeout=".length));
+      continue;
+    }
+    if (argument.startsWith("-")) throw new Error(`Unknown option: ${argument}.`);
+    ids.push(argument);
+  }
+  if (ids.length === 0) {
+    throw new Error("Usage: devspace agents wait <id>... [--timeout <seconds>] [--json]");
+  }
+  return { ids, ...(timeoutMs === undefined ? {} : { timeoutMs }) };
+}
+
+function parseAgentWaitTimeout(value: string | undefined): number {
+  if (!value || !/^\d+$/.test(value)) {
+    throw new Error("Agent wait timeout must be a non-negative integer number of seconds.");
+  }
+  const timeoutMs = Number(value) * 1_000;
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs > 2_147_483_647) {
+    throw new Error("Agent wait timeout is too large.");
+  }
+  return timeoutMs;
 }
 
 async function runAgentsDaemon(args: string[], json: boolean): Promise<void> {
@@ -718,12 +792,39 @@ function presentAgentResult<T, E extends LocalAgentError>(
   throw new Error(result.error.message);
 }
 
-function printJson(value: unknown): void {
-  console.log(JSON.stringify(value));
+function presentAgentWorkflowResult<T, E extends LocalAgentError>(
+  result: BetterResult<T, E>,
+  json: boolean,
+): T | undefined {
+  if (result.isOk()) return result.value;
+  const error = toAgentErrorPayload(result.error);
+  if (json) printJson({ error });
+  else console.error(formatAgentCommandError(error));
+  process.exitCode = 1;
+  return undefined;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+async function runAgentWorkflowCommand(json: boolean, command: () => Promise<void>): Promise<void> {
+  try {
+    await command();
+  } catch (error) {
+    writeAgentWorkflowError(error instanceof Error ? error.message : String(error), json);
+  }
+}
+
+function writeAgentWorkflowError(message: string, json: boolean): void {
+  const error = { code: "AGENT_COMMAND_ERROR", message, retryable: false };
+  if (json) printJson({ error });
+  else console.error(formatAgentCommandError(error));
+  process.exitCode = 1;
+}
+
+function printAgentXml(fragment: string): void {
+  if (fragment) console.log(fragment);
+}
+
+function printJson(value: unknown): void {
+  console.log(JSON.stringify(value));
 }
 
 function printAgentsHelp(): void {
@@ -736,6 +837,7 @@ function printAgentsHelp(): void {
       "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] [--json] <prompt>",
       "  devspace agents continue <id> [--model <model>] [--effort <level>] [--json] <prompt>",
       "  devspace agents show <id> [--json]",
+      "  devspace agents wait <id>... [--timeout <seconds>] [--json]",
       "  devspace agents targets [--json]",
       "  devspace agents daemon <status|stop|logs> [--json]",
     ].join("\n"),

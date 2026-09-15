@@ -22,7 +22,7 @@ try {
   assert.equal(defaults.uiEnabled, false);
   assert.equal(defaults.skillsEnabled, true);
   assert.equal(defaults.artifactsEnabled, true);
-  assert.deepEqual(defaults.subagents, { enabled: false, providers: [] });
+  assert.deepEqual(defaults.subagents, { enabled: false, instructions: "on-demand", providers: [] });
   assert.equal(defaults.logging.level, "info");
   assert.equal(defaults.logging.format, "json");
   assert.equal(defaults.logging.file, true);

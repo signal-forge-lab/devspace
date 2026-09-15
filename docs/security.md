@@ -105,19 +105,14 @@ download hosts and redirects. Arbitrary URL strings, local source paths,
 credentials, malformed references, and unknown object fields are rejected.
 
 Absolute paths, traversal, symlinked parents, and existing destinations also
-fail closed. Windows additionally rejects drive-relative paths, UNC/device
-namespaces, alternate data streams, DOS reserved names, invalid filename
-characters, and trailing dots/spaces. Downloads stream under the configured
-per-file limit and are published without overwrite. Linux stages with POSIX
-owner-only permissions; Windows inherits the validated destination directory's
-ACL rather than claiming POSIX `0600` semantics. DevSpace does not extract or
-execute transferred content.
-
-Linux uses descriptor-anchored directory operations. The Node-only Windows
-implementation repeatedly checks directory identity and canonical containment
-and rejects links/junctions visible through Node's filesystem metadata, but it
-does not claim Linux-equivalent elimination of filesystem races or complete
-visibility into every possible Windows reparse tag.
+fail closed. Downloads stream under the configured per-file limit and are
+published without overwrite. On Linux, destination traversal stays anchored to
+opened directory descriptors. On Windows, DevSpace holds native directory
+handles without delete sharing, rejects reparse points, and keeps those handles
+open while Node performs the path-based write and publication operations. On
+POSIX systems the partial is created with mode `0600`; Windows permissions
+follow inherited ACLs. DevSpace does not extract or execute transferred
+content.
 
 ## Workspace File Publication
 
