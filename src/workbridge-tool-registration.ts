@@ -373,11 +373,61 @@ export function registerWorkbridgeExtensionTools({
     registerTool,
   });
 
-  registerArtifactTools(server, {
+  const artifactServer = {
+    registerTool: ((name: string, definition: unknown, handler: unknown) => {
+      if (name !== "download_artifact") {
+        return (artifactRegisterTool as (...args: unknown[]) => unknown)(
+          server,
+          name,
+          definition,
+          handler,
+        );
+      }
+
+      const upstreamDefinition = definition as {
+        inputSchema?: Record<string, unknown>;
+        [key: string]: unknown;
+      };
+      const upstreamInputSchema = upstreamDefinition.inputSchema ?? {};
+      const adaptedInputSchema: Record<string, unknown> = {
+        file: (upstreamInputSchema.file as z.ZodType).describe(
+          "Native file value authorized and supplied by the MCP host.",
+        ),
+        workspaceId: z.string().min(1).describe(
+          "Workspace to use. Reuse the current project's workspaceId.",
+        ),
+        path: upstreamInputSchema.path,
+      };
+      const adaptedDefinition = {
+        ...upstreamDefinition,
+        description:
+          "Stream one MCP-host-provided native file to a requested relative path inside a workspace. Existing destinations, arbitrary URLs, absolute paths, traversal, symlinked parents, source filesystem paths, and malformed file objects are rejected.",
+        inputSchema: adaptedInputSchema,
+      };
+      const adaptedHandler = (async (
+        input: { file: unknown; workspaceId: string; path: string },
+        ...extra: unknown[]
+      ) => (handler as (...args: unknown[]) => unknown)(
+        {
+          file: input.file,
+          workspace_id: input.workspaceId,
+          path: input.path,
+        },
+        ...extra,
+      )) as typeof handler;
+
+      return (artifactRegisterTool as (...args: unknown[]) => unknown)(
+        server,
+        name,
+        adaptedDefinition,
+        adaptedHandler,
+      );
+    }) as McpServer["registerTool"],
+  };
+  registerArtifactTools(artifactServer, {
     config,
     workspaces,
     incomingArtifactAdapters,
-    registerTool: artifactRegisterTool,
   });
 }
 
@@ -421,7 +471,7 @@ function registerAoCredentialStatusTool({
     },
     async ({ workspaceId }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       try {
         let credential = await loadAoOpenAiApiKeyFromSops({ cwd: workspace.root });
         const credentialPresent = Boolean(credential);
@@ -519,7 +569,7 @@ function registerSemanticActionTool({
     },
     async ({ workspaceId, action, parameters }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       const redactions = workspacePathRedactions(workspace.root);
       const typedAction = action as SerenaSemanticAction;
 
@@ -645,7 +695,7 @@ function registerGraftActionTool({
     },
     async ({ workspaceId, action, parameters, yieldTimeMs, maxOutputTokens }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       const typedAction = action as GraftAction;
 
       try {
@@ -780,7 +830,7 @@ function registerCodebaseMemoryActionTool({
     },
     async ({ workspaceId, action, parameters }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       const redactions = workspacePathRedactions(workspace.root);
       const typedAction = action as CodebaseMemoryAction;
       try {
@@ -904,7 +954,7 @@ function registerCodexProcessTools({
         retryContext,
       } = typedInput;
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       const redactions = workspacePathRedactions(workspace.root);
       const displayCommand = redactPathsInText(cmd, redactions);
       const displayWorkingDirectory = redactPathsInText(workingDirectory ?? ".", redactions);
@@ -968,7 +1018,7 @@ function registerCodexProcessTools({
     },
     async ({ workspaceId, sessionId, chars, columns, rows, yieldTimeMs, maxOutputTokens }) => {
       const startedAt = performance.now();
-      workspaces.getWorkspace(workspaceId);
+      await workspaces.getWorkspace(workspaceId);
       const snapshot = await processSessions.write({
         workspaceId,
         sessionId,
@@ -1037,7 +1087,7 @@ function registerWorkspaceActionTool({
         workingDirectory, yieldTimeMs, maxOutputTokens, intent, retryContext,
       } = rawInput as WorkspaceActionToolInput;
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       const workspaceRedactions = workspaceActionInputRedactions(
         workspace.root,
         workingDirectory,

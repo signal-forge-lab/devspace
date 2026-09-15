@@ -17,7 +17,7 @@ import {
   const modeRef = createPiSandboxModeRef("full_access");
   const tools = new Map<string, { execute: (...args: any[]) => Promise<unknown> }>();
   try {
-    createPiSandboxExtension(workspace, modeRef, {
+    await createPiSandboxExtension(workspace, modeRef, {
       ...process.env,
       DEVSPACE_PI_ENV_TEST: "provider-env",
     })({
@@ -120,7 +120,7 @@ if (SandboxManager.isSupportedPlatform() && dependencies.errors.length === 0) {
     const retargetedSession = {};
     const retargetedModeRef = createPiSandboxModeRef("allowed");
     const retargetedTools = new Map<string, { execute: (...args: any[]) => Promise<unknown> }>();
-    createPiSandboxExtension(workspaceAlias, retargetedModeRef)({
+    await createPiSandboxExtension(workspaceAlias, retargetedModeRef)({
       registerTool: (tool: { name: string; execute: (...args: any[]) => Promise<unknown> }) =>
         retargetedTools.set(tool.name, tool),
     } as never);

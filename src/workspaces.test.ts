@@ -361,6 +361,8 @@ test("workspace cache evicts old contexts without losing advertised skill reads"
   try {
     const registry = new WorkspaceRegistry(config, store);
     const first = await registry.openWorkspace(context.root);
+    const firstSkillRead = await registry.resolveReadPath(first.workspace, skillFile);
+    registry.markReadPathLoaded(first.workspace, firstSkillRead);
     assert.equal(
       (await registry.resolveReadPath(first.workspace, resourceFile)).absolutePath,
       await realpath(resourceFile),
@@ -372,6 +374,8 @@ test("workspace cache evicts old contexts without losing advertised skill reads"
 
     const restored = await registry.getWorkspace(first.workspace.id);
     assert.notEqual(restored, first.workspace);
+    const restoredSkillRead = await registry.resolveReadPath(restored, skillFile);
+    registry.markReadPathLoaded(restored, restoredSkillRead);
     assert.equal(
       (await registry.resolveReadPath(restored, resourceFile)).absolutePath,
       await realpath(resourceFile),

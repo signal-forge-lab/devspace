@@ -59,7 +59,7 @@ test("worktrees prune removes only managed worktrees unused for three days", asy
   database.close();
 
   const env = writeTestDevspaceConfig(configDir, {
-    workspaces: { allowedRoots: [sourceRoot], worktreeRoot },
+    workspaces: { allowedRoots: [root], worktreeRoot },
     storage: { stateDir },
   });
 

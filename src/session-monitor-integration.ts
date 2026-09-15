@@ -90,7 +90,7 @@ export function createSessionMonitorToolRegistrar(
       const input = objectValue(args[0]);
       const workspaceId = stringValue(input?.workspaceId);
       const workspaceIdentity = workspaceId
-        ? workspaceIdentityForId(workspaces, workspaceId)
+        ? await workspaceIdentityForId(workspaces, workspaceId)
         : undefined;
       const pendingWorkspace = name === "open_workspace"
         ? workspaceDisplayInfo(input?.path)
@@ -120,7 +120,7 @@ export function createSessionMonitorToolRegistrar(
               reference,
               result,
               resultWorkspaceId
-                ? workspaceIdentityForId(workspaces, resultWorkspaceId, result)
+                ? await workspaceIdentityForId(workspaces, resultWorkspaceId, result)
                 : undefined,
             );
             return result;
@@ -276,14 +276,14 @@ function positiveInteger(value: unknown): number | undefined {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
 }
 
-function workspaceIdentityForId(
+async function workspaceIdentityForId(
   workspaces: WorkspaceRegistry,
   workspaceId: string | undefined,
   result?: unknown,
-): SessionMonitorWorkspaceIdentity | undefined {
+): Promise<SessionMonitorWorkspaceIdentity | undefined> {
   if (!workspaceId) return undefined;
   try {
-    const workspace = workspaces.getWorkspace(workspaceId);
+    const workspace = await workspaces.getWorkspace(workspaceId);
     const display = workspaceDisplayInfo(workspace.root, workspace.sourceRoot);
     return {
       workspaceId,

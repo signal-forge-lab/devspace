@@ -55,7 +55,7 @@ import { ProcessSessionManager } from "./process-sessions.js";
 import { SerenaSemanticManager } from "./serena-semantic.js";
 import { CodebaseMemoryManager } from "./codebase-memory-code-intelligence.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
-import { openAiConversationScopeId } from "./request-meta.js";
+import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
 import { runCleanupSteps, shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
 import { createWorkspaceStore } from "./workspace-store.js";
@@ -116,6 +116,26 @@ interface RunningServer {
   localAgentProviders: LocalAgentProviderStatus[];
   runtimeStatus(): SessionMonitorRuntimeStatus;
   close(): Promise<void>;
+}
+
+type TrackToolActivity = <T>(operation: () => Promise<T>) => Promise<T>;
+
+class ToolActivityTracker {
+  private readonly active = new Set<Promise<unknown>>();
+
+  readonly track: TrackToolActivity = <T>(operation: () => Promise<T>): Promise<T> => {
+    const promise = operation();
+    this.active.add(promise);
+    const remove = () => this.active.delete(promise);
+    void promise.then(remove, remove);
+    return promise;
+  };
+
+  async waitForIdle(): Promise<void> {
+    while (this.active.size > 0) {
+      await Promise.allSettled(Array.from(this.active));
+    }
+  }
 }
 
 function mcpServerInfo() {
@@ -341,6 +361,7 @@ export function createMcpServer(
     baseRegisterTool?: AppToolRegistrar;
     registerAppResources?: boolean;
   } = {},
+  trackToolActivity?: TrackToolActivity,
 ): McpServer {
   const toolSurface = getToolSurface(config.toolMode);
   const server = registration.server ?? new McpServer(mcpServerInfo(), mcpServerOptions());
@@ -350,6 +371,15 @@ export function createMcpServer(
     definition: unknown,
     handler: unknown,
   ) => (sdkServer.registerTool as (...args: unknown[]) => unknown)(name, definition, handler)) as AppToolRegistrar;
+  const baseRegisterTool = registration.baseRegisterTool ?? sdkBaseRegisterTool;
+  const trackedBaseRegisterTool = trackToolActivity
+    ? ((sdkServer, name, definition, handler) => {
+        const trackedHandler = (async (...args: unknown[]) => trackToolActivity(
+          () => Promise.resolve((handler as (...handlerArgs: unknown[]) => unknown)(...args)),
+        )) as typeof handler;
+        return baseRegisterTool(sdkServer, name, definition, trackedHandler);
+      }) as AppToolRegistrar
+    : baseRegisterTool;
   const {
     registerTool,
     artifactRegisterTool,
@@ -358,7 +388,7 @@ export function createMcpServer(
     softPause,
     workspaces,
     monitorContext,
-    baseRegisterTool: registration.baseRegisterTool ?? sdkBaseRegisterTool,
+    baseRegisterTool: trackedBaseRegisterTool,
   });
   const registerSdkTool = ((name, definition, handler) =>
     (registerTool as (...args: unknown[]) => unknown)(server, name, definition, handler)) as McpServer["registerTool"];
@@ -461,14 +491,21 @@ export function createMcpServer(
         includeBootstrapContext,
       } = await workspaces.openWorkspace(
         { path, mode, baseRef },
-        { conversationScopeId: openAiConversationScopeId(_meta) },
+        { conversationScopeId: conversationScopeIdFromRequestMeta(_meta) },
       );
       const review = await reviewCheckpoints.initializeWorkspace({
         workspaceId: workspace.id,
         root: workspace.root,
       });
+      const preloadSubagents = config.subagents.enabled
+        && config.subagents.instructions === "preload";
+      const subagentsSkill = workspace.skills.find((skill) => skill.name === "subagents");
+      const preloadedSubagentInstructions = preloadSubagents && subagentsSkill
+        ? readFileSync(subagentsSkill.filePath, "utf8")
+        : undefined;
       const cardSkills = workspace.skills
         .filter((skill) => !skill.disableModelInvocation)
+        .filter((skill) => !(preloadSubagents && skill.name === "subagents"))
         .map((skill) => ({
           name: skill.name,
           description: skill.description,
@@ -503,7 +540,7 @@ export function createMcpServer(
       const cardInstruction = config.skillsEnabled
         ? "Use this workspaceId for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
         : "Use this workspaceId for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file.";
-      const instruction = workspaceReused
+      const workspaceInstruction = workspaceReused
         ? [
             `Workspace already open as ${workspace.id}.`,
             "Continue with this workspaceId.",
@@ -512,6 +549,13 @@ export function createMcpServer(
         : workspace.mode === "worktree"
           ? "Use this workspaceId for subsequent work in this isolated worktree. Keep reusing it while working in this worktree. Follow the project instructions, nested instruction files, skills, agent profiles, and diagnostics returned for it."
           : cardInstruction;
+      const instruction = preloadedSubagentInstructions && includeBootstrapContext
+        ? [
+            workspaceInstruction,
+            "Subagent workflow instructions:",
+            preloadedSubagentInstructions,
+          ].join("\n\n")
+        : workspaceInstruction;
       const resultContent: ToolContent[] = [
         {
           type: "text" as const,
@@ -645,8 +689,8 @@ export function createMcpServer(
     },
     async ({ workspaceId, ...input }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
-      const readPath = workspaces.resolveReadPath(workspace, input.path);
+      const workspace = await workspaces.getWorkspace(workspaceId);
+      const readPath = await workspaces.resolveReadPath(workspace, input.path);
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
         {
@@ -710,7 +754,7 @@ export function createMcpServer(
     },
     async ({ workspaceId }, { _meta }) => {
       const startedAt = performance.now();
-      const workspace = workspaces.getWorkspace(workspaceId);
+      const workspace = await workspaces.getWorkspace(workspaceId);
       const reviewRef = typeof _meta?.["devspace/reviewRef"] === "string"
         ? _meta["devspace/reviewRef"]
         : undefined;
@@ -782,6 +826,7 @@ function compileModernMcpToolCatalog(
   sessionMonitor: SessionMonitor,
   semanticManager: SerenaSemanticManager,
   codebaseMemoryManager: CodebaseMemoryManager,
+  trackToolActivity: TrackToolActivity,
 ): CompiledMcpToolCatalog {
   const recorder = createMcpToolCatalogRecorder();
   createMcpServer(
@@ -800,6 +845,7 @@ function compileModernMcpToolCatalog(
       baseRegisterTool: recorder.registrar,
       registerAppResources: false,
     },
+    trackToolActivity,
   );
   return recorder.compile();
 }
@@ -853,6 +899,7 @@ export function createServer(
   const codebaseMemoryManager = new CodebaseMemoryManager({ stateDir: config.stateDir });
   const softPause = new SoftPauseController(config.stateDir);
   const sessionMonitor = new SessionMonitor();
+  const toolActivities = new ToolActivityTracker();
   const nodeSaturation = new NodeSaturationMetrics();
   nodeSaturation.start();
   const serverStartedAt = Date.now();
@@ -869,6 +916,7 @@ export function createServer(
     sessionMonitor,
     semanticManager,
     codebaseMemoryManager,
+    toolActivities.track,
   );
   sessionLifecycle.start();
   const modernMcpHandler = createMcpHandler(() => {
@@ -877,7 +925,15 @@ export function createServer(
     if (requestReference) modernMcpMetrics.beginRegistration(requestReference);
     try {
       const adapter = createModernMcpServerAdapter(mcpServerInfo(), mcpServerOptions());
-      bindMcpToolCatalog(adapter.registerTool, modernMcpToolCatalog);
+      bindMcpToolCatalog(
+        (name, definition, handler) =>
+          (adapter.registrationTarget.registerTool as (...args: unknown[]) => unknown)(
+            name,
+            definition,
+            handler,
+          ),
+        modernMcpToolCatalog,
+      );
       if (requestReference) {
         modernMcpMetrics.recordTimings(requestReference, {
           registrationMs: performance.now() - registrationStartedAt,
@@ -1135,6 +1191,8 @@ export function createServer(
           { monitor: sessionMonitor, sessionId: () => transport?.sessionId },
           semanticManager,
           codebaseMemoryManager,
+          {},
+          toolActivities.track,
         );
         await server.connect(transport);
       } else {
@@ -1170,6 +1228,7 @@ export function createServer(
           () => sessionLifecycle.close(),
           () => semanticManager.close(),
           () => codebaseMemoryManager.close(),
+          () => toolActivities.waitForIdle(),
           () => processSessions.shutdown(),
           () => oauthProvider?.close(),
           () => workspaceStore.close?.(),
