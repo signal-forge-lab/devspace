@@ -1,5 +1,6 @@
 "use strict";
 
+const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const {
@@ -8,10 +9,23 @@ const {
   resolveWorkbridgeProjectRoot,
 } = require("../monitor/supervisor.cjs");
 
-function supervisorStateFile(environment = process.env) {
-  const appData = environment.APPDATA?.trim();
-  if (!appData) throw new Error("APPDATA is required for Workbridge Monitor control state.");
-  return path.join(appData, "@workbridge", "session-monitor-desktop", "supervisor-state.json");
+function supervisorStateFile(environment = process.env, platform = process.platform, homeDir = os.homedir()) {
+  let stateRoot;
+  if (platform === "win32") {
+    const appData = environment.APPDATA?.trim();
+    if (!appData) throw new Error("APPDATA is required for Workbridge Monitor control state on Windows.");
+    stateRoot = appData;
+  } else if (platform === "darwin") {
+    const home = environment.HOME?.trim() || homeDir;
+    if (!home) throw new Error("HOME is required for Workbridge Monitor control state on macOS.");
+    stateRoot = path.join(home, "Library", "Application Support");
+  } else {
+    const home = environment.HOME?.trim() || homeDir;
+    stateRoot = environment.XDG_STATE_HOME?.trim()
+      || (home ? path.join(home, ".local", "state") : undefined);
+    if (!stateRoot) throw new Error("HOME or XDG_STATE_HOME is required for Workbridge Monitor control state.");
+  }
+  return path.join(stateRoot, "@workbridge", "session-monitor-desktop", "supervisor-state.json");
 }
 
 function parseInvocation(argv) {

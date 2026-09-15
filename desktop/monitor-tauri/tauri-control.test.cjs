@@ -9,10 +9,18 @@ assert.deepEqual(parseInvocation(["node", "helper", "build-restart"]), { kind: "
 assert.deepEqual(parseInvocation(["node", "helper", "save-config"]), { kind: "save-config" });
 assert.throws(() => parseInvocation(["node", "helper", "shell"]), /Unsupported/);
 assert.equal(
-  supervisorStateFile({ APPDATA: "C:\\Users\\test\\AppData\\Roaming" }),
+  supervisorStateFile({ APPDATA: "C:\\Users\\test\\AppData\\Roaming" }, "win32", "C:\\Users\\test"),
   path.join("C:\\Users\\test\\AppData\\Roaming", "@workbridge", "session-monitor-desktop", "supervisor-state.json"),
 );
-assert.throws(() => supervisorStateFile({}), /APPDATA/);
+assert.throws(() => supervisorStateFile({}, "win32", "C:\\Users\\test"), /APPDATA/);
+assert.equal(
+  supervisorStateFile({ HOME: "/Users/test" }, "darwin", "/Users/test"),
+  path.join("/Users/test", "Library", "Application Support", "@workbridge", "session-monitor-desktop", "supervisor-state.json"),
+);
+assert.equal(
+  supervisorStateFile({ HOME: "/home/test", XDG_STATE_HOME: "/tmp/state" }, "linux", "/home/test"),
+  path.join("/tmp/state", "@workbridge", "session-monitor-desktop", "supervisor-state.json"),
+);
 assert.deepEqual(startupConfigFromDevspace({
   server: { publicBaseUrl: "https://example.test", trustProxy: true },
   workspaces: {

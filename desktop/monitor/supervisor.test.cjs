@@ -614,27 +614,25 @@ void (async () => {
     assert.equal("command" in spawnEvent, false);
     assert.equal("env" in spawnEvent, false);
 
-    if (process.platform === "win32") {
-      fs.mkdirSync(path.join(projectRoot, "scripts"), { recursive: true });
-      fs.writeFileSync(
-        path.join(projectRoot, "scripts", "workbridge-secure-tunnel-runtime-windows.ps1"),
-        "",
-        "utf8",
-      );
-      let tunnelEnsureInvocation;
-      const tunnelEnsureSupervisor = new WorkbridgeSupervisor({
-        monitorUrl: "http://127.0.0.1:9/monitor",
-        projectRoot,
-        tokenFile: path.join(temporaryRoot, "tunnel-ensure-state.json"),
-      });
-      tunnelEnsureSupervisor.runCommand = async (command, args, options) => {
-        tunnelEnsureInvocation = { command, args, options };
-      };
-      await tunnelEnsureSupervisor.ensureSecureTunnel();
-      assert.match(tunnelEnsureInvocation.command, /^(?:pwsh|powershell)\.exe$/);
-      assert.deepEqual(tunnelEnsureInvocation.args.slice(-2), ["-Action", "ensure"]);
-      assert.equal(tunnelEnsureInvocation.options.purpose, "tunnel-ensure");
-    }
+    fs.mkdirSync(path.join(projectRoot, "scripts"), { recursive: true });
+    fs.writeFileSync(
+      path.join(projectRoot, "scripts", "workbridge-secure-tunnel-runtime.mjs"),
+      "",
+      "utf8",
+    );
+    let tunnelEnsureInvocation;
+    const tunnelEnsureSupervisor = new WorkbridgeSupervisor({
+      monitorUrl: "http://127.0.0.1:9/monitor",
+      projectRoot,
+      tokenFile: path.join(temporaryRoot, "tunnel-ensure-state.json"),
+    });
+    tunnelEnsureSupervisor.runCommand = async (command, args, options) => {
+      tunnelEnsureInvocation = { command, args, options };
+    };
+    await tunnelEnsureSupervisor.ensureSecureTunnel();
+    assert.match(path.basename(tunnelEnsureInvocation.command).toLowerCase(), /^node(?:\.exe)?$/);
+    assert.deepEqual(tunnelEnsureInvocation.args.slice(-1), ["ensure"]);
+    assert.equal(tunnelEnsureInvocation.options.purpose, "tunnel-ensure");
 
     const signals = [];
     const terminationLogFile = path.join(temporaryRoot, "termination-actions.jsonl");

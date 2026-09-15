@@ -124,6 +124,51 @@ Run:
 npx @waishnav/devspace serve
 ```
 
+### Workbridge checkout on macOS
+
+The Workbridge downstream checkout keeps the server core cross-platform. On a
+Mac development checkout, the same Node server, workspace, Git/worktree,
+process-session, Serena, and Graft paths can be exercised with the normal
+commands above after the repository dependencies are installed. The currently
+provisioned Codebase Memory pilot remains Windows x64-only and is not part of
+this macOS readiness slice.
+
+The downstream Tauri Monitor also has a local macOS launch path:
+
+```bash
+pnpm monitor:launch
+```
+
+On macOS this builds the Tauri host binary on first launch and starts it
+detached. The Windows path continues to use the existing PowerShell launcher.
+The first Mac run still requires the normal Rust/Tauri system prerequisites and
+must be validated on the Mac before the Monitor is treated as production-ready
+there. Desktop-process memory sampling is intentionally reported as unavailable
+on non-Windows hosts rather than making Monitor status fail.
+
+The Workbridge Secure Tunnel helper now uses the same package commands on both
+Windows and macOS:
+
+```bash
+pnpm tunnel:status
+pnpm tunnel:ensure
+pnpm tunnel:launch -- --tunnel-id tunnel_0123456789abcdef0123456789abcdef
+```
+
+On Windows the portable entrypoint delegates to the existing PowerShell
+implementation. The legacy `-TunnelId` / `-Alias` argument spellings remain
+accepted. On macOS the helper uses `WORKBRIDGE_TUNNEL_CLIENT_PATH` when set, or
+`~/Documents/Intelligence Works/tools/openai-tunnel-client/tunnel-client` by
+default, and reads `CONTROL_PLANE_API_KEY` from the process environment or the
+existing `~/.config/sops/secrets/global.sops.json` via `sops`. The secret is
+passed to the tunnel client through its environment, not as a command-line
+value.
+
+Native `download_artifact` remains deliberately disabled on macOS. Its current
+Linux and Windows implementations rely on platform-specific filesystem safety
+primitives, so macOS support must stay fail-closed until its destination and
+publish path is implemented and validated on an actual Mac filesystem.
+
 If your tunnel URL changes, update the persisted value before starting:
 
 ```bash

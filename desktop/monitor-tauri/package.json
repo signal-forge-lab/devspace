@@ -6,6 +6,7 @@
     "tauri": "tauri",
     "test": "node tauri-control.test.cjs && cargo test --manifest-path src-tauri/Cargo.toml",
     "check": "cargo check --manifest-path src-tauri/Cargo.toml",
+    "build:host": "cargo build --release --manifest-path src-tauri/Cargo.toml",
     "build:win": "tauri build --bundles nsis"
   },
   "devDependencies": {

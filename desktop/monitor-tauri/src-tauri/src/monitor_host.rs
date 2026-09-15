@@ -1041,14 +1041,42 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn supervisor_state_file_for(
+    platform: &str,
+    app_data: Option<&Path>,
+    home: Option<&Path>,
+    xdg_state_home: Option<&Path>,
+) -> Option<PathBuf> {
+    let root = match platform {
+        "windows" => app_data?.to_path_buf(),
+        "macos" => home?.join("Library").join("Application Support"),
+        _ => xdg_state_home
+            .map(Path::to_path_buf)
+            .or_else(|| home.map(|value| value.join(".local").join("state")))?,
+    };
+    Some(
+        root.join("@workbridge")
+            .join("session-monitor-desktop")
+            .join("supervisor-state.json"),
+    )
+}
+
+fn supervisor_state_file() -> Option<PathBuf> {
+    let app_data = env::var_os("APPDATA").map(PathBuf::from);
+    let home = home_dir();
+    let xdg_state_home = env::var_os("XDG_STATE_HOME").map(PathBuf::from);
+    supervisor_state_file_for(
+        env::consts::OS,
+        app_data.as_deref(),
+        home.as_deref(),
+        xdg_state_home.as_deref(),
+    )
+}
+
 fn supervisor_control_token_present() -> bool {
-    let Some(app_data) = env::var_os("APPDATA") else {
+    let Some(file) = supervisor_state_file() else {
         return false;
     };
-    let file = PathBuf::from(app_data)
-        .join("@workbridge")
-        .join("session-monitor-desktop")
-        .join("supervisor-state.json");
     fs::read_to_string(file)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -1278,7 +1306,18 @@ fn desktop_memory_snapshot(host_pid: u32, previous_peak: u64) -> Result<Value, S
 
 #[cfg(not(windows))]
 fn desktop_memory_snapshot(_host_pid: u32, _previous_peak: u64) -> Result<Value, String> {
-    Err("Tauri Monitor memory sampling is supported on Windows only.".to_string())
+    Ok(unavailable_desktop_memory_snapshot())
+}
+
+fn unavailable_desktop_memory_snapshot() -> Value {
+    json!({
+        "workingSetBytes": null,
+        "privateBytes": null,
+        "peakWorkingSetBytes": null,
+        "processes": [],
+        "system": null,
+        "complete": false,
+    })
 }
 
 #[cfg(windows)]
@@ -1401,6 +1440,52 @@ mod tests {
         assert_ne!(
             path_identity("~/Documents/Workbridge"),
             path_identity("~/Documents/Other")
+        );
+    }
+
+    #[test]
+    fn supervisor_state_path_is_platform_appropriate() {
+        assert_eq!(
+            supervisor_state_file_for(
+                "windows",
+                Some(Path::new(r"C:\Users\test\AppData\Roaming")),
+                Some(Path::new(r"C:\Users\test")),
+                None,
+            ),
+            Some(
+                PathBuf::from(r"C:\Users\test\AppData\Roaming")
+                    .join("@workbridge")
+                    .join("session-monitor-desktop")
+                    .join("supervisor-state.json")
+            )
+        );
+        assert_eq!(
+            supervisor_state_file_for(
+                "macos",
+                None,
+                Some(Path::new("/Users/test")),
+                None,
+            ),
+            Some(
+                PathBuf::from("/Users/test/Library/Application Support")
+                    .join("@workbridge")
+                    .join("session-monitor-desktop")
+                    .join("supervisor-state.json")
+            )
+        );
+    }
+
+    #[test]
+    fn unavailable_desktop_memory_is_non_fatal_and_explicit() {
+        let snapshot = unavailable_desktop_memory_snapshot();
+        assert_eq!(snapshot.get("complete").and_then(Value::as_bool), Some(false));
+        assert!(snapshot.get("workingSetBytes").is_some_and(Value::is_null));
+        assert_eq!(
+            snapshot
+                .get("processes")
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(0)
         );
     }
 

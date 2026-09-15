@@ -9,7 +9,6 @@ const https = require("node:https");
 const os = require("node:os");
 const path = require("node:path");
 const { MemoryHistoryLogger } = require("./memory-log.cjs");
-const { resolvePowerShellExecutable } = require("./powershell.cjs");
 
 const SUPPORTED_ACTIONS = new Set([
   "start",
@@ -332,13 +331,12 @@ class WorkbridgeSupervisor extends EventEmitter {
   }
 
   async ensureSecureTunnel() {
-    if (process.platform !== "win32") return;
-    const script = path.join(this.projectRoot, "scripts", "workbridge-secure-tunnel-runtime-windows.ps1");
+    const script = path.join(this.projectRoot, "scripts", "workbridge-secure-tunnel-runtime.mjs");
     if (!fs.existsSync(script)) return;
     this.setPhase("starting", "Ensuring Secure Tunnel…");
     await this.runCommand(
-      resolvePowerShellExecutable(),
-      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Action", "ensure"],
+      nodeCommand(),
+      [script, "ensure"],
       { purpose: "tunnel-ensure", env: this.commandEnvironment() },
     );
   }
