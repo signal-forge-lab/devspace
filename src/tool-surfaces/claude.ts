@@ -22,7 +22,7 @@ import {
   textBlock,
 } from "./shared.js";
 
-const CLAUDE_INSTRUCTIONS = `Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
+const CLAUDE_INSTRUCTIONS = `Use ${toolNames.read} for direct file reads, ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for inspection, tests, builds, and other commands. Shell commands run with the local user's authority and are not sandboxed; workspace validation only selects their initial working directory. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
 
 export function claudeInstructions({
   agents,
@@ -36,18 +36,18 @@ export function registerClaudeTools(context: ToolRegistrationContext): void {
   registerShellTool(context);
 }
 
-const CLAUDE_SHELL_DESCRIPTION = "Run a shell command in a workspace with the user's local permissions.";
+const CLAUDE_SHELL_DESCRIPTION = `Run a shell command with the local user's authority. Commands are not sandboxed; workspace validation only selects the initial working directory. Use this for file inspection, tests, builds, package scripts, and other commands.`;
 
 function registerClaudeMutationTools(context: ToolRegistrationContext): void {
-  const { server, config, workspaces } = context;
+  const { registerTool, config, workspaces } = context;
 
-  server.registerTool(
+  registerTool(
     toolNames.write,
     {
       title: "Write file",
-      description: "Create or completely overwrite a file in a workspace.",
+      description: `Create or completely overwrite a file in a workspace. Prefer ${toolNames.edit} for targeted changes to existing files.`,
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspaceId: z.string().describe(workspaceIdDescription),
         path: z
           .string()
           .describe("File path to write, relative to the workspace root."),
@@ -56,12 +56,14 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
       outputSchema: resultOutputSchema(),
       annotations: WRITE_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, ...input }) => {
+    async ({ workspaceId, ...input }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const workspace = await workspaces.getWorkspace(workspaceId);
-      const path = await workspaces.resolvePath(workspace, input.path);
-      const response = await writeFileTool({ ...input, path }, { cwd: workspace.root });
+      const workspace = workspaces.getWorkspace(workspaceId);
+      workspaces.resolvePath(workspace, input.path);
+      const response = await writeFileTool(input, {
+        cwd: workspace.root,
+        root: workspace.root,
+      });
 
       if (response.isError) {
         logFailedToolResponse(
@@ -94,26 +96,25 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
     },
   );
 
-  server.registerTool(
+  registerTool(
     toolNames.edit,
     {
       title: "Edit file",
-      description:
-        "Edit one file in a workspace by replacing exact text blocks. Each old_text must match a unique, non-overlapping region of the original file.",
+      description: `Edit one file in a workspace by replacing exact text blocks. Prefer this over ${toolNames.write} for targeted changes. Each oldText must match a unique, non-overlapping region of the original file; merge nearby changes into one edit and keep oldText as small as possible while still unique.`,
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspaceId: z.string().describe(workspaceIdDescription),
         path: z
           .string()
           .describe("File path to edit, relative to the workspace root."),
         edits: z
           .array(
             z.object({
-              old_text: z
+              oldText: z
                 .string()
                 .describe(
                   "Exact text to replace. Must match uniquely in the original file.",
                 ),
-              new_text: z.string().describe("Replacement text."),
+              newText: z.string().describe("Replacement text."),
             }),
           )
           .min(1),
@@ -123,19 +124,14 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
       }),
       annotations: EDIT_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, edits, ...input }) => {
+    async ({ workspaceId, ...input }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const workspace = await workspaces.getWorkspace(workspaceId);
-      const path = await workspaces.resolvePath(workspace, input.path);
-      const response = await editFileTool({
-        ...input,
-        path,
-        edits: edits.map(({ old_text, new_text }) => ({
-          oldText: old_text,
-          newText: new_text,
-        })),
-      }, { cwd: workspace.root });
+      const workspace = workspaces.getWorkspace(workspaceId);
+      workspaces.resolvePath(workspace, input.path);
+      const response = await editFileTool(input, {
+        cwd: workspace.root,
+        root: workspace.root,
+      });
 
       if (response.isError) {
         logFailedToolResponse(
@@ -176,19 +172,19 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
 }
 
 function registerShellTool(context: ToolRegistrationContext): void {
-  const { server, config, workspaces } = context;
+  const { registerTool, config, workspaces } = context;
 
-  server.registerTool(
+  registerTool(
     toolNames.shell,
     {
       title: "Bash",
       description: CLAUDE_SHELL_DESCRIPTION,
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspaceId: z.string().describe(workspaceIdDescription),
         command: z
           .string()
           .describe("Shell command to execute."),
-        working_directory: z
+        workingDirectory: z
           .string()
           .optional()
           .describe(
@@ -204,17 +200,16 @@ function registerShellTool(context: ToolRegistrationContext): void {
       outputSchema: resultOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, working_directory, ...input }) => {
+    async ({ workspaceId, workingDirectory, ...input }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const workingDirectory = working_directory;
-      const workspace = await workspaces.getWorkspace(workspaceId);
+      const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = await workspaces.resolveWorkingDirectory(
         workspace,
         workingDirectory,
       );
       const response = await runShellTool(input, {
         cwd,
+        root: workspace.root,
       });
 
       if (response.isError) {

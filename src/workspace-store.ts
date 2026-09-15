@@ -87,8 +87,19 @@ export interface WorkspaceStore {
 export class SqliteWorkspaceStore implements WorkspaceStore {
   private readonly database: DatabaseHandle;
 
-  constructor(stateDir: string) {
+  constructor(stateDir: string, maxSessionAgeMs?: number) {
     this.database = openDatabase(stateDir);
+    if (maxSessionAgeMs !== undefined) {
+      this.database.db
+        .delete(workspaceSessions)
+        .where(
+          and(
+            eq(workspaceSessions.mode, "checkout"),
+            lt(workspaceSessions.lastUsedAt, new Date(Date.now() - maxSessionAgeMs).toISOString()),
+          ),
+        )
+        .run();
+    }
   }
 
   createSession(input: {
@@ -310,8 +321,8 @@ export class SqliteWorkspaceStore implements WorkspaceStore {
 
 }
 
-export function createWorkspaceStore(stateDir: string): WorkspaceStore {
-  return new SqliteWorkspaceStore(stateDir);
+export function createWorkspaceStore(stateDir: string, maxSessionAgeMs?: number): WorkspaceStore {
+  return new SqliteWorkspaceStore(stateDir, maxSessionAgeMs);
 }
 
 export function createWorkspaceStoreResult(

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
@@ -6,9 +7,11 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
 import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import { resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
-import { createMcpHandler } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
+import { createMcpHandler, isLegacyRequest } from "@modelcontextprotocol/server";
+import { toNodeHandler, toWebRequest } from "@modelcontextprotocol/node";
 import {
   registerAppResource,
   registerAppTool,
@@ -19,7 +22,6 @@ import type { Request, Response } from "express";
 import * as z from "zod/v4";
 import {
   isArtifactDownloadSupportedPlatform,
-  registerArtifactTools,
 } from "./artifact-tools.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {
@@ -30,21 +32,32 @@ import {
   logEvent,
   requestIp,
   requestPath,
+  sessionIdPrefix,
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { SoftPauseController } from "./soft-pause.js";
 import {
-  compileMcpRegistrationSurface,
-  createModernMcpServerAdapter,
-  modernMcpAdapterErrorLogFields,
-  type McpRegistrationTarget,
-} from "./mcp-modern-server.js";
+  McpSessionRegistry,
+  type McpSessionCloseResult,
+} from "./mcp-sessions.js";
+import { McpSessionLifecycle, isOpenAiMcpClient } from "./mcp-session-lifecycle.js";
+import { ModernMcpRequestMetrics } from "./mcp-modern-metrics.js";
+import { NodeSaturationMetrics } from "./node-saturation-metrics.js";
+import { detectModernMcpProbe } from "./mcp-modern-probe.js";
+import { createModernMcpServerAdapter } from "./mcp-modern-server.js";
+import {
+  bindMcpToolCatalog,
+  createMcpToolCatalogRecorder,
+  type CompiledMcpToolCatalog,
+} from "./mcp-tool-catalog.js";
 import { ProcessSessionManager } from "./process-sessions.js";
+import { SerenaSemanticManager } from "./serena-semantic.js";
+import { CodebaseMemoryManager } from "./codebase-memory-code-intelligence.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
-import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
-import { shutdownHttpServer } from "./server-shutdown.js";
+import { openAiConversationScopeId } from "./request-meta.js";
+import { runCleanupSteps, shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
-import { DEVSPACE_VERSION } from "./version.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
 import {
@@ -72,44 +85,51 @@ import {
   type ToolContent,
   type ToolSurface,
 } from "./tool-surfaces/types.js";
+import {
+  registerSessionMonitorRoutes,
+  type AppToolRegistrar,
+  type SessionMonitorContext,
+  type SessionMonitorRuntimeStatus,
+} from "./session-monitor-integration.js";
+import { SessionMonitor } from "./session-monitor.js";
+import {
+  createWorkbridgeToolRegistrars,
+  registerWorkbridgeExtensionTools,
+  workbridgeServerInstructions,
+} from "./workbridge-tool-registration.js";
+import { configProvenance } from "./workbridge-config-provenance.js";
+import { runtimeBuildIdentity } from "./workbridge-runtime-identity.js";
+import { LEGACY_SERVICE_NAME, PRODUCT_DISPLAY_NAME } from "./branding.js";
+import { PACKAGE_VERSION } from "./version.js";
 
+type Transport = StreamableHTTPServerTransport;
+// MCP clients can reconnect without closing the previous transport. Bound stale
+// session retention so abandoned MCP servers do not accumulate for the life of the process.
+const MCP_SESSION_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
+const MCP_SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
-
-function mcpServerInfo() {
-  return {
-    name: "devspace",
-    title: "DevSpace",
-    version: DEVSPACE_VERSION,
-    description:
-      "Coding tools for project workspaces. Open each project or worktree once, then reuse its workspace_id.",
-  };
-}
 
 interface RunningServer {
   app: ReturnType<typeof createMcpExpressApp>;
+  monitorApp: ReturnType<typeof express>;
   config: ServerConfig;
   localAgentProviders: LocalAgentProviderStatus[];
+  runtimeStatus(): SessionMonitorRuntimeStatus;
   close(): Promise<void>;
 }
 
-type TrackToolActivity = <T>(operation: () => Promise<T>) => Promise<T>;
-
-class ToolActivityTracker {
-  private readonly active = new Set<Promise<unknown>>();
-
-  readonly track: TrackToolActivity = <T>(operation: () => Promise<T>): Promise<T> => {
-    const promise = operation();
-    this.active.add(promise);
-    const remove = () => this.active.delete(promise);
-    void promise.then(remove, remove);
-    return promise;
+function mcpServerInfo() {
+  return {
+    name: LEGACY_SERVICE_NAME,
+    title: PRODUCT_DISPLAY_NAME,
+    version: PACKAGE_VERSION,
+    description:
+      "Coding tools for project workspaces. Open each project or worktree once, then reuse its workspaceId.",
   };
+}
 
-  async waitForIdle(): Promise<void> {
-    while (this.active.size > 0) {
-      await Promise.allSettled(Array.from(this.active));
-    }
-  }
+function mcpServerOptions() {
+  return { instructions: workbridgeServerInstructions() };
 }
 
 interface WorkspaceAppManifestEntry {
@@ -126,15 +146,15 @@ function serverInstructions(
 ): string {
   const artifactInstruction =
     config.artifactsEnabled && isArtifactDownloadSupportedPlatform()
-      ? " When the user provides an attached or generated file that needs to be added to the workspace, pass the provided file directly to download_artifact with the existing workspace_id and a suitable relative destination path. Do not reconstruct attached files manually."
+      ? ` When the user supplies or generates a file that is not present on the ${PRODUCT_DISPLAY_NAME} host, use download_artifact with its native file value, the existing workspace ID, and a suitable relative destination path chosen from the user's request and project structure. The tool refuses to overwrite an existing destination and returns the normalized workspace-relative path. Use normal workspace tools when explicit inspection, replacement, movement, renaming, or deletion is needed. Do not recreate binary files with write/edit calls or place signed URLs, native file objects, base64 content, or invented host paths in shell commands or logs.`
       : "";
   const showChangesInstruction =
-    " If files are modified, call show_changes once after the final related change and before the final response.";
+    " If the turn successfully modifies files by creating, editing, overwriting, deleting, moving, or applying patches, call show_changes exactly once for that workspace after the final related file change and before your final response so the user can inspect the aggregate diff for that turn. Do not call it after every individual file change.";
   const skills = config.skillsEnabled
-    ? `When ${toolNames.openWorkspace} returns available skills and a task matches one, use ${toolNames.read} with the returned skill path before proceeding. `
+    ? `When ${toolNames.openWorkspace} returns available skills and a task matches a skill, use ${toolNames.read} to read that skill's path before proceeding. Skill paths may be outside the workspace, but ${toolNames.read} only permits advertised SKILL.md files and files under already-loaded skill directories. `
     : "";
-  const agents = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in available_agents_files, use ${toolNames.read} to inspect that instruction file and follow it. `;
-  const common = `Call ${toolNames.openWorkspace} when starting work in a project folder or isolated worktree without a usable workspace_id, then reuse the returned workspace_id for subsequent operations in that workspace.`;
+  const agents = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
+  const common = `Use ${PRODUCT_DISPLAY_NAME} for coding work. Call ${toolNames.openWorkspace} once for each project folder or isolated worktree, then keep using its workspaceId. During continued work in the same project or worktree, do not call ${toolNames.openWorkspace} again. Open another workspace only when changing projects, switching checkout/worktree mode, creating another isolated worktree, or when the current workspaceId is rejected.`;
 
   return `${common} ${toolSurface.instructions({ agents, skills })}${artifactInstruction}${showChangesInstruction}`;
 }
@@ -260,7 +280,7 @@ function workspaceAppHtml(config: ServerConfig): string {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>DevSpace Workspace</title>
+    <title>${PRODUCT_DISPLAY_NAME} Workspace</title>
     <script type="module" crossorigin src="${assetUrl(baseUrl, entry.file)}"></script>
 ${stylesheets}
   </head>
@@ -312,50 +332,43 @@ export function createMcpServer(
   processSessions: ProcessSessionManager,
   resolveLocalAgentProviders: () => LocalAgentProviderStatus[],
   incomingArtifactAdapters: readonly IncomingArtifactAdapter[],
-  trackToolActivity?: TrackToolActivity,
+  softPause = new SoftPauseController(config.stateDir),
+  monitorContext?: SessionMonitorContext,
+  semanticManager = new SerenaSemanticManager({ stateDir: config.stateDir }),
+  codebaseMemoryManager = new CodebaseMemoryManager({ stateDir: config.stateDir }),
+  registration: {
+    server?: McpServer;
+    baseRegisterTool?: AppToolRegistrar;
+    registerAppResources?: boolean;
+  } = {},
 ): McpServer {
   const toolSurface = getToolSurface(config.toolMode);
-  const server = new McpServer(
-    mcpServerInfo(),
-    {
-      instructions: serverInstructions(config, toolSurface),
-    },
-  );
-
-  registerMcpSurface(
-    server,
+  const server = registration.server ?? new McpServer(mcpServerInfo(), mcpServerOptions());
+  const sdkBaseRegisterTool = ((
+    sdkServer: McpServer,
+    name: string,
+    definition: unknown,
+    handler: unknown,
+  ) => (sdkServer.registerTool as (...args: unknown[]) => unknown)(name, definition, handler)) as AppToolRegistrar;
+  const {
+    registerTool,
+    artifactRegisterTool,
+  } = createWorkbridgeToolRegistrars({
     config,
+    softPause,
     workspaces,
-    reviewCheckpoints,
-    processSessions,
-    resolveLocalAgentProviders,
-    incomingArtifactAdapters,
-    trackToolActivity,
-  );
-  return server;
-}
+    monitorContext,
+    baseRegisterTool: registration.baseRegisterTool ?? sdkBaseRegisterTool,
+  });
+  const registerSdkTool = ((name, definition, handler) =>
+    (registerTool as (...args: unknown[]) => unknown)(server, name, definition, handler)) as McpServer["registerTool"];
 
-function registerMcpSurface(
-  server: McpRegistrationTarget,
-  config: ServerConfig,
-  workspaces: WorkspaceRegistry,
-  reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
-  processSessions: ProcessSessionManager,
-  resolveLocalAgentProviders: () => LocalAgentProviderStatus[],
-  incomingArtifactAdapters: readonly IncomingArtifactAdapter[],
-  trackToolActivity?: TrackToolActivity,
-): void {
-  const registrationTarget = trackToolActivity
-    ? withTrackedToolHandlers(server, trackToolActivity)
-    : server;
-  const toolSurface = getToolSurface(config.toolMode);
-
-  registerAppResource(
-    registrationTarget,
-    "DevSpace Diff Card",
+  if (registration.registerAppResources !== false && config.widgets !== "off") registerAppResource(
+    server,
+    `${PRODUCT_DISPLAY_NAME} Diff Card`,
     WORKSPACE_APP_URI,
     {
-      description: "Interactive card for viewing DevSpace file diffs.",
+      description: `Interactive card for viewing ${PRODUCT_DISPLAY_NAME} file diffs.`,
       _meta: {
         ui: {
           csp: appCsp(config),
@@ -381,13 +394,13 @@ function registerMcpSurface(
     },
   );
 
-  registerAppTool(
-    registrationTarget,
+  registerTool(
+    server,
     "open_workspace",
     {
       title: "Open workspace",
       description:
-        "Start work in a project directory or isolated worktree when no usable workspace_id exists for it. During continued work, reuse the existing workspace_id instead of calling this tool again. By default this uses the actual checkout; set mode=\"worktree\" for isolated or parallel work.",
+        "Start work in a project directory or isolated worktree when no usable workspaceId exists for it. During continued work, reuse the existing workspaceId instead of calling this tool again. By default this uses the actual checkout; set mode=\"worktree\" for isolated or parallel work.",
       inputSchema: {
         path: z
           .string()
@@ -400,32 +413,32 @@ function registerMcpSurface(
           .describe(
             "Defaults to checkout, which works in the actual directory. Use worktree for isolated or parallel Git work.",
           ),
-        base_ref: z
+        baseRef: z
           .string()
           .optional()
           .describe("Git ref to base a worktree on. Only used with mode=\"worktree\". Defaults to HEAD."),
       },
       outputSchema: {
-        workspace_id: z.string(),
+        workspaceId: z.string(),
         root: z.string(),
         mode: z.enum(["checkout", "worktree"]),
-        source_root: z.string().optional(),
+        sourceRoot: z.string().optional(),
         worktree: z
           .object({
             path: z.string(),
-            base_ref: z.string(),
-            base_sha: z.string(),
-            dirty_source: z.boolean(),
+            baseRef: z.string(),
+            baseSha: z.string(),
+            dirtySource: z.boolean(),
             detached: z.boolean(),
             managed: z.boolean(),
           })
           .optional(),
-        agents_files: z.array(workspaceAgentsFileOutputSchema).optional(),
-        available_agents_files: z.array(workspaceAvailableAgentsFileOutputSchema).optional(),
+        agentsFiles: z.array(workspaceAgentsFileOutputSchema).optional(),
+        availableAgentsFiles: z.array(workspaceAvailableAgentsFileOutputSchema).optional(),
         skills: z.array(workspaceSkillOutputSchema).optional(),
-        agent_providers: z.array(workspaceLocalAgentProviderOutputSchema).optional(),
+        agentProviders: z.array(workspaceLocalAgentProviderOutputSchema).optional(),
         agents: z.array(workspaceLocalAgentOutputSchema).optional(),
-        skill_diagnostics: z.array(z.unknown()).optional(),
+        skillDiagnostics: z.array(z.unknown()).optional(),
         review: z.discriminatedUnion("available", [
           z.object({ available: z.literal(true) }),
           z.object({
@@ -438,9 +451,8 @@ function registerMcpSurface(
       ...workspaceAppDescriptorMeta(config),
       annotations: { readOnlyHint: true },
     },
-    async ({ path, mode, base_ref }, { _meta }) => {
+    async ({ path, mode, baseRef }, { _meta }) => {
       const startedAt = performance.now();
-      const baseRef = base_ref;
       const {
         workspace,
         agentsFiles,
@@ -449,21 +461,14 @@ function registerMcpSurface(
         includeBootstrapContext,
       } = await workspaces.openWorkspace(
         { path, mode, baseRef },
-        { conversationScopeId: conversationScopeIdFromRequestMeta(_meta) },
+        { conversationScopeId: openAiConversationScopeId(_meta) },
       );
       const review = await reviewCheckpoints.initializeWorkspace({
         workspaceId: workspace.id,
         root: workspace.root,
       });
-      const preloadSubagents = config.subagents.enabled
-        && config.subagents.instructions === "preload";
-      const subagentsSkill = workspace.skills.find((skill) => skill.name === "subagents");
-      const preloadedSubagentInstructions = preloadSubagents && subagentsSkill
-        ? readFileSync(subagentsSkill.filePath, "utf8")
-        : undefined;
       const cardSkills = workspace.skills
         .filter((skill) => !skill.disableModelInvocation)
-        .filter((skill) => !(preloadSubagents && skill.name === "subagents"))
         .map((skill) => ({
           name: skill.name,
           description: skill.description,
@@ -496,24 +501,17 @@ function registerMcpSurface(
       const loadedAgentsFiles = includeBootstrapContext ? cardAgentsFiles : [];
       const availableAgentsFileOutputs = includeBootstrapContext ? cardAvailableAgentsFiles : [];
       const cardInstruction = config.skillsEnabled
-        ? "Use this workspace_id for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agents_files instructions. Before working under a path listed in available_agents_files, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
-        : "Use this workspace_id for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agents_files instructions. Before working under a path listed in available_agents_files, read that instruction file.";
-      const workspaceInstruction = workspaceReused
+        ? "Use this workspaceId for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
+        : "Use this workspaceId for subsequent work in this project. Keep reusing it while working in this project. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file.";
+      const instruction = workspaceReused
         ? [
             `Workspace already open as ${workspace.id}.`,
-            "Continue with this workspace_id.",
+            "Continue with this workspaceId.",
             "Keep following the project instructions, nested instruction files, skills, agent profiles, and diagnostics already provided for this workspace.",
           ].join("\n\n")
         : workspace.mode === "worktree"
-          ? "Use this workspace_id for subsequent work in this isolated worktree. Keep reusing it while working in this worktree. Follow the project instructions, nested instruction files, skills, agent profiles, and diagnostics returned for it."
+          ? "Use this workspaceId for subsequent work in this isolated worktree. Keep reusing it while working in this worktree. Follow the project instructions, nested instruction files, skills, agent profiles, and diagnostics returned for it."
           : cardInstruction;
-      const instruction = preloadedSubagentInstructions && includeBootstrapContext
-        ? [
-            workspaceInstruction,
-            "Subagent workflow instructions:",
-            preloadedSubagentInstructions,
-          ].join("\n\n")
-        : workspaceInstruction;
       const resultContent: ToolContent[] = [
         {
           type: "text" as const,
@@ -582,29 +580,20 @@ function registerMcpSurface(
           },
         },
         structuredContent: {
-          workspace_id: workspace.id,
+          workspaceId: workspace.id,
           root: workspace.root,
           mode: workspace.mode,
-          source_root: workspace.sourceRoot,
-          worktree: workspace.worktree
-            ? {
-                path: workspace.worktree.path,
-                base_ref: workspace.worktree.baseRef,
-                base_sha: workspace.worktree.baseSha,
-                dirty_source: workspace.worktree.dirtySource,
-                detached: workspace.worktree.detached,
-                managed: workspace.worktree.managed,
-              }
-            : undefined,
+          sourceRoot: workspace.sourceRoot,
+          worktree: workspace.worktree,
           review,
           ...(includeBootstrapContext
             ? {
-                agents_files: loadedAgentsFiles,
-                available_agents_files: availableAgentsFileOutputs,
+                agentsFiles: loadedAgentsFiles,
+                availableAgentsFiles: availableAgentsFileOutputs,
                 skills: visibleSkills,
-                agent_providers: visibleAgentProviders,
+                agentProviders: visibleAgentProviders,
                 agents: visibleAgents,
-                skill_diagnostics: workspace.skillDiagnostics,
+                skillDiagnostics: workspace.skillDiagnostics,
               }
             : {}),
           instruction,
@@ -613,29 +602,29 @@ function registerMcpSurface(
     },
   );
 
-  registrationTarget.registerTool(
+  server.registerTool(
     toolNames.read,
     {
       title: "Read file",
       description:
         [
-          "Read all or part of a file in a workspace.",
+          "Read a file in a workspace. Use this for file inspection instead of shell commands like cat or sed.",
           "Use this tool to inspect relevant AGENTS.md or CLAUDE.md files listed by open_workspace before working in nested directories.",
           config.skillsEnabled
-            ? "If available skills were returned and a task matches one, read the returned skill path before proceeding."
+            ? "If available skills were returned and a task matches one, read that skill's path before proceeding. Skill paths may be outside the workspace; only advertised SKILL.md files and files under already-loaded skill directories are readable."
             : "",
         ]
           .filter(Boolean)
           .join(" "),
       inputSchema: {
-        workspace_id: z
+        workspaceId: z
           .string()
           .describe(workspaceIdDescription),
         path: z
           .string()
           .describe(
             config.skillsEnabled
-              ? "File path relative to the workspace root, or a skill path returned by open_workspace."
+              ? "File path to read, relative to the workspace root. May also be an advertised skill path from open_workspace skills."
               : "File path to read, relative to the workspace root.",
           ),
         offset: z
@@ -654,14 +643,17 @@ function registerMcpSurface(
       outputSchema: resultOutputSchema(),
       annotations: { readOnlyHint: true },
     },
-    async ({ workspace_id, ...input }) => {
+    async ({ workspaceId, ...input }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const workspace = await workspaces.getWorkspace(workspaceId);
-      const readPath = await workspaces.resolveReadPath(workspace, input.path);
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const readPath = workspaces.resolveReadPath(workspace, input.path);
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
-        { cwd: workspace.root },
+        {
+          cwd: workspace.root,
+          root: workspace.root,
+          readRoots: readPath.readRoots,
+        },
       );
 
       if (response.isError) {
@@ -672,6 +664,7 @@ function registerMcpSurface(
         }, response.content, startedAt);
         return response;
       }
+      workspaces.markReadPathLoaded(workspace, readPath);
 
       logToolCall(config, {
         tool: toolNames.read,
@@ -691,33 +684,33 @@ function registerMcpSurface(
   );
 
   toolSurface.register({
-    server: registrationTarget,
+    server,
+    registerTool: registerSdkTool,
     config,
     workspaces,
     processSessions,
   });
 
-  registerAppTool(
-    registrationTarget,
+  registerTool(
+    server,
     "show_changes",
     {
       title: "Show changes",
       description:
         "Show the changes made in this turn for an open workspace. Call this once after the final related file change and before your final response so the user can review the combined diff. Do not call it after each individual file change.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspaceId: z.string().describe(workspaceIdDescription),
       },
       outputSchema: resultOutputSchema({
-        workspace_id: z.string(),
-        review_ref: z.string().regex(/^[0-9a-f]{40,64}$/),
+        workspaceId: z.string(),
+        reviewRef: z.string().regex(/^[0-9a-f]{40,64}$/),
       }),
       ...workspaceAppDescriptorMeta(config),
       annotations: { readOnlyHint: true },
     },
-    async ({ workspace_id }, { _meta }) => {
+    async ({ workspaceId }, { _meta }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const workspace = await workspaces.getWorkspace(workspaceId);
+      const workspace = workspaces.getWorkspace(workspaceId);
       const reviewRef = typeof _meta?.["devspace/reviewRef"] === "string"
         ? _meta["devspace/reviewRef"]
         : undefined;
@@ -754,39 +747,61 @@ function registerMcpSurface(
           },
         },
         structuredContent: {
-          workspace_id: workspaceId,
-          review_ref: review.reviewRef,
+          workspaceId,
+          reviewRef: review.reviewRef,
           result: contentText(content),
         },
       };
     },
   );
 
-  if (config.artifactsEnabled && isArtifactDownloadSupportedPlatform()) {
-    registerArtifactTools(registrationTarget, {
-      config,
-      workspaces,
-      incomingArtifactAdapters,
-    });
-  }
+  registerWorkbridgeExtensionTools({
+    server,
+    config,
+    workspaces,
+    processSessions,
+    semanticManager,
+    codebaseMemoryManager,
+    incomingArtifactAdapters,
+    registerTool,
+    artifactRegisterTool,
+    shellToolMeta: { _meta: {} },
+  });
+
+  return server;
 }
 
-function withTrackedToolHandlers(
-  server: McpRegistrationTarget,
-  trackToolActivity: TrackToolActivity,
-): McpRegistrationTarget {
-  return {
-    registerTool: ((...args: unknown[]) => {
-      const handler = args.at(-1) as (...handlerArgs: unknown[]) => unknown;
-      return (server.registerTool as (...callArgs: unknown[]) => unknown)(
-        ...args.slice(0, -1),
-        (...handlerArgs: unknown[]) => trackToolActivity(
-          () => Promise.resolve(handler(...handlerArgs)),
-        ),
-      );
-    }) as McpRegistrationTarget["registerTool"],
-    registerResource: server.registerResource.bind(server),
-  };
+function compileModernMcpToolCatalog(
+  config: ServerConfig,
+  workspaces: WorkspaceRegistry,
+  reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
+  processSessions: ProcessSessionManager,
+  resolveLocalAgentProviders: () => LocalAgentProviderStatus[],
+  incomingArtifactAdapters: readonly IncomingArtifactAdapter[],
+  softPause: SoftPauseController,
+  sessionMonitor: SessionMonitor,
+  semanticManager: SerenaSemanticManager,
+  codebaseMemoryManager: CodebaseMemoryManager,
+): CompiledMcpToolCatalog {
+  const recorder = createMcpToolCatalogRecorder();
+  createMcpServer(
+    config,
+    workspaces,
+    reviewCheckpoints,
+    processSessions,
+    resolveLocalAgentProviders,
+    incomingArtifactAdapters,
+    softPause,
+    { monitor: sessionMonitor, sessionId: () => undefined },
+    semanticManager,
+    codebaseMemoryManager,
+    {
+      server: new McpServer(mcpServerInfo(), mcpServerOptions()),
+      baseRegisterTool: recorder.registrar,
+      registerAppResources: false,
+    },
+  );
+  return recorder.compile();
 }
 
 export interface CreateServerOptions {
@@ -806,63 +821,81 @@ export function createServer(
     host: config.host,
     ...(allowedHosts ? { allowedHosts } : {}),
   });
+  const monitorApp = express();
+  monitorApp.disable("x-powered-by");
+  const sessionLifecycle = new McpSessionLifecycle<Transport>({
+    log: (level, event, fields) => logEvent(config.logging, level, event, fields),
+  });
+  const modernMcpMetrics = new ModernMcpRequestMetrics();
+  const modernMcpRequestContext = new AsyncLocalStorage<symbol>();
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
-  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
-  const bearerAuth = requireBearerAuth({
-    verifier: oauthProvider,
-    requiredScopes: [config.oauth.scopes[0] ?? "devspace"],
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
-  });
-  const workspaceStore = createWorkspaceStore(config.stateDir);
+  const oauthProvider = config.oauth
+    ? new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir)
+    : undefined;
+  const bearerAuth = oauthProvider && config.oauth
+    ? requireBearerAuth({
+        verifier: oauthProvider,
+        requiredScopes: [config.oauth.scopes[0] ?? "devspace"],
+        resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
+      })
+    : undefined;
+  const workspaceStore = createWorkspaceStore(config.stateDir, config.workspaceSessionMaxAgeMs);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
   const processSessions = new ProcessSessionManager();
-  const toolActivities = new ToolActivityTracker();
-  const localAgentProviders = buildLocalAgentProviderStatuses(
-    config.subagents,
-    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
-  );
   const resolveLocalAgentProviders = () => buildLocalAgentProviderStatuses(
     config.subagents,
-    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
+    getLocalAgentProviderAvailabilitySnapshot(),
   );
-  const modernToolSurface = getToolSurface(config.toolMode);
-  const bindModernMcpSurface = compileMcpRegistrationSurface((target) => {
-    registerMcpSurface(
-      target,
-      config,
-      workspaces,
-      reviewCheckpoints,
-      processSessions,
-      resolveLocalAgentProviders,
-      incomingArtifactAdapters,
-      toolActivities.track,
-    );
-  });
-  const logMcpHandlerError = (error: Error) => logEvent(
-    config.logging,
-    "error",
-    "mcp_handler_error",
-    modernMcpAdapterErrorLogFields(error),
+  const localAgentProviders = resolveLocalAgentProviders();
+  const semanticManager = new SerenaSemanticManager({ stateDir: config.stateDir });
+  const codebaseMemoryManager = new CodebaseMemoryManager({ stateDir: config.stateDir });
+  const softPause = new SoftPauseController(config.stateDir);
+  const sessionMonitor = new SessionMonitor();
+  const nodeSaturation = new NodeSaturationMetrics();
+  nodeSaturation.start();
+  const serverStartedAt = Date.now();
+  const buildIdentity = runtimeBuildIdentity();
+  const runtimeConfigProvenance = config.provenance ?? configProvenance();
+  const modernMcpToolCatalog = compileModernMcpToolCatalog(
+    config,
+    workspaces,
+    reviewCheckpoints,
+    processSessions,
+    resolveLocalAgentProviders,
+    incomingArtifactAdapters,
+    softPause,
+    sessionMonitor,
+    semanticManager,
+    codebaseMemoryManager,
   );
-  const mcpHandler = createMcpHandler(() => {
-    const adapter = createModernMcpServerAdapter(
-      mcpServerInfo(),
-      { instructions: serverInstructions(config, modernToolSurface) },
-    );
-    bindModernMcpSurface(adapter.registrationTarget);
-    return adapter.server;
-  }, {
-    legacy: "stateless",
-    onerror: logMcpHandlerError,
-  });
-  const mcpNodeHandler = toNodeHandler(mcpHandler, {
-    onerror: logMcpHandlerError,
+  sessionLifecycle.start();
+  const modernMcpHandler = createMcpHandler(() => {
+    const registrationStartedAt = performance.now();
+    const requestReference = modernMcpRequestContext.getStore();
+    if (requestReference) modernMcpMetrics.beginRegistration(requestReference);
+    try {
+      const adapter = createModernMcpServerAdapter(mcpServerInfo(), mcpServerOptions());
+      bindMcpToolCatalog(adapter.registerTool, modernMcpToolCatalog);
+      if (requestReference) {
+        modernMcpMetrics.recordTimings(requestReference, {
+          registrationMs: performance.now() - registrationStartedAt,
+        });
+      }
+      return adapter.server;
+    } finally {
+      if (requestReference) modernMcpMetrics.endRegistration(requestReference);
+    }
+  }, { legacy: "reject" });
+  const modernNodeHandler = toNodeHandler(modernMcpHandler, {
+    onerror: (error) => logEvent(config.logging, "error", "mcp_modern_adapter_error", {
+      error: error instanceof Error ? error.message : String(error),
+    }),
   });
 
   if (config.logging.trustProxy) {
-    app.set("trust proxy", true);
+    app.set("trust proxy", 1);
   }
 
   app.use((req, res, next) => {
@@ -888,16 +921,18 @@ export function createServer(
     next();
   });
 
-  app.use(
-    mcpAuthRouter({
-      provider: oauthProvider,
-      issuerUrl: new URL(config.publicBaseUrl),
-      baseUrl: new URL(config.publicBaseUrl),
-      resourceServerUrl,
-      scopesSupported: config.oauth.scopes,
-      resourceName: "DevSpace",
-    }),
-  );
+  if (oauthProvider && config.oauth) {
+    app.use(
+      mcpAuthRouter({
+        provider: oauthProvider,
+        issuerUrl: new URL(config.publicBaseUrl),
+        baseUrl: new URL(config.publicBaseUrl),
+        resourceServerUrl,
+        scopesSupported: config.oauth.scopes,
+        resourceName: PRODUCT_DISPLAY_NAME,
+      }),
+    );
+  }
 
   app.options("/mcp-app-assets/{*asset}", (_req, res) => {
     setAssetHeaders(res);
@@ -915,39 +950,199 @@ export function createServer(
   );
 
   app.get("/healthz", (_req, res) => {
-    res.json({ ok: true, name: "devspace" });
+    res.json({ ok: true, name: LEGACY_SERVICE_NAME });
   });
 
+  const runtimeStatus = (): SessionMonitorRuntimeStatus => {
+    const pauseState = softPause.status();
+    const memory = process.memoryUsage();
+    return {
+      server: {
+        status: "running",
+        pid: process.pid,
+        startedAt: new Date(serverStartedAt).toISOString(),
+        uptimeMs: Math.max(0, Date.now() - serverStartedAt),
+        version: PACKAGE_VERSION,
+        port: config.port,
+        monitorPort: config.monitorPort,
+        controlEnabled: Boolean(process.env.WORKBRIDGE_MONITOR_CONTROL_TOKEN?.trim()),
+        stateDir: config.stateDir,
+        mcpConnectionMode: config.mcpConnectionMode,
+        buildIdentity,
+        configProvenance: runtimeConfigProvenance,
+        startupConfig: {
+          publicBaseUrl: config.publicBaseUrl,
+          allowedRoots: [...config.allowedRoots],
+          auxiliaryRoots: [...config.auxiliaryRoots],
+          worktreeRoot: config.worktreeRoot,
+          stateDir: config.stateDir,
+          trustProxy: config.logging.trustProxy,
+        },
+        memory: {
+          rssBytes: memory.rss,
+          heapUsedBytes: memory.heapUsed,
+        },
+      },
+      mcpSessions: sessionLifecycle.snapshot(8),
+      modernMcpRequests: modernMcpMetrics.snapshot(8),
+      nodeSaturation: nodeSaturation.snapshot(),
+      ...(pauseState ? { softPause: pauseState } : {}),
+    };
+  };
+  const sessionMonitorRoutes = registerSessionMonitorRoutes(
+    monitorApp,
+    sessionMonitor,
+    undefined,
+    runtimeStatus,
+  );
+
   app.all("/mcp", async (req, res) => {
+    const requestStartedAt = performance.now();
     const requestId = res.locals.requestId as string | undefined;
+    const sessionId = req.header("mcp-session-id");
+    const initializeRequest = req.method === "POST" && isInitializeRequest(req.body);
+    const requestMethods = mcpRequestMethods(req.method, req.body);
+    const modernProbe = detectModernMcpProbe({ headers: req.headers, body: req.body });
 
-    await new Promise<void>((resolve, reject) => {
-      bearerAuth(req, res, (error?: unknown) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
-    if (res.headersSent) return;
-
-    if (!req.auth?.resource || !oauthProvider.isResourceAllowed(req.auth.resource)) {
-      logEvent(config.logging, "warn", "auth_denied", {
+    if (modernProbe) {
+      logEvent(config.logging, "info", "mcp_modern_probe_detected", {
         requestId,
-        method: req.method,
-        path: requestPath(req),
-        reason: "invalid_oauth_resource",
-        ...requestLogFields(req, config),
+        protocolEra: "modern",
+        ...modernProbe,
       });
-      sendJsonRpcError(res, 401, -32001, "Unauthorized");
-      return;
+    }
+
+    let authMs = 0;
+    if (bearerAuth) {
+      const authStartedAt = performance.now();
+      await new Promise<void>((resolve, reject) => {
+        bearerAuth(req, res, (error?: unknown) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      authMs = performance.now() - authStartedAt;
+      if (res.headersSent) return;
+
+      if (!req.auth?.resource || !checkResourceAllowed({ requestedResource: req.auth.resource, configuredResource: resourceServerUrl })) {
+        logEvent(config.logging, "warn", "auth_denied", {
+          requestId,
+          method: req.method,
+          path: requestPath(req),
+          reason: "invalid_oauth_resource",
+          ...requestLogFields(req, config),
+        });
+        sendJsonRpcError(res, 401, -32001, "Unauthorized");
+        return;
+      }
     }
 
     logEvent(config.logging, "debug", "mcp_request", {
       requestId,
       method: req.method,
+      requestMethods,
+      sessionIdPresent: Boolean(sessionId),
+      sessionIdPrefix: sessionIdPrefix(sessionId),
+      isInitialize: initializeRequest,
     });
 
     try {
-      await mcpNodeHandler(req, res, req.body);
+      const classifyStartedAt = performance.now();
+      const webRequest = await toWebRequest(req, req.body);
+      const legacyRequest = await isLegacyRequest(webRequest, req.body);
+      const classifyMs = performance.now() - classifyStartedAt;
+      if (!legacyRequest) {
+        const modernRequest = modernMcpMetrics.begin({
+          requestId,
+          method: modernProbe?.rpcMethod ?? requestMethods[0]?.slice(0, 160) ?? req.method,
+          tool: modernProbe?.mcpNameHeader,
+          clientName: modernProbe?.clientName,
+          clientVersion: modernProbe?.clientVersion,
+          protocolVersion: modernProbe?.protocolVersion,
+        });
+        modernMcpMetrics.recordTimings(modernRequest, { authMs, classifyMs });
+        const handlerStartedAt = performance.now();
+        modernMcpMetrics.beginHandler(modernRequest);
+        try {
+          await modernMcpRequestContext.run(
+            modernRequest,
+            () => modernNodeHandler(req, res, req.body),
+          );
+          modernMcpMetrics.recordTimings(modernRequest, {
+            handlerMs: performance.now() - handlerStartedAt,
+            totalMs: performance.now() - requestStartedAt,
+          });
+          modernMcpMetrics.finish(modernRequest, res.statusCode < 400);
+        } catch (error) {
+          modernMcpMetrics.recordTimings(modernRequest, {
+            handlerMs: performance.now() - handlerStartedAt,
+            totalMs: performance.now() - requestStartedAt,
+          });
+          modernMcpMetrics.finish(modernRequest, false);
+          throw error;
+        } finally {
+          modernMcpMetrics.endHandler(modernRequest);
+        }
+        return;
+      }
+
+      let transport: Transport | undefined;
+
+      if (sessionId) {
+        transport = sessionLifecycle.beginRequest(sessionId, requestMethods);
+        if (!transport) {
+          sendJsonRpcError(res, 404, -32000, "Unknown MCP session");
+          return;
+        }
+        sessionLifecycle.trackRequestUntilResponseEnd(sessionId, res);
+      } else if (initializeRequest) {
+        transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: () => randomUUID(),
+          onsessioninitialized: (newSessionId) => {
+            const metadata = mcpInitializeMetadata(req);
+            if (transport) {
+              sessionLifecycle.register(newSessionId, transport, metadata, {
+                requestActive: true,
+                oneShotCleanupEligible: isOpenAiMcpClient(metadata),
+              });
+              sessionLifecycle.trackRequestUntilResponseEnd(newSessionId, res);
+            }
+            logEvent(config.logging, "info", "mcp_session_created", {
+              requestId,
+              sessionIdPrefix: sessionIdPrefix(newSessionId),
+              activeSessionCount: sessionLifecycle.size,
+              clientName: metadata.clientName,
+              clientVersion: metadata.clientVersion,
+              protocolVersion: metadata.protocolVersion,
+              ...requestLogFields(req, config),
+            });
+          },
+        });
+
+        transport.onclose = () => {
+          const closedSessionId = transport?.sessionId;
+          if (closedSessionId) sessionLifecycle.remove(closedSessionId, "transport_close");
+        };
+
+        const server = createMcpServer(
+          config,
+          workspaces,
+          reviewCheckpoints,
+          processSessions,
+          resolveLocalAgentProviders,
+          incomingArtifactAdapters,
+          softPause,
+          { monitor: sessionMonitor, sessionId: () => transport?.sessionId },
+          semanticManager,
+          codebaseMemoryManager,
+        );
+        await server.connect(transport);
+      } else {
+        sendJsonRpcError(res, 400, -32000, "No valid MCP session");
+        return;
+      }
+
+      await transport.handleRequest(req, res, req.body);
     } catch (error) {
       logEvent(config.logging, "error", "mcp_request_error", {
         requestId,
@@ -962,24 +1157,58 @@ export function createServer(
   let closePromise: Promise<void> | undefined;
   return {
     app,
+    monitorApp,
     config,
     localAgentProviders,
+    runtimeStatus,
     close: () => {
       closePromise ??= (async () => {
-        try {
-          await mcpHandler.close();
-        } catch (error) {
-          logEvent(config.logging, "warn", "mcp_handler_close_failed", {
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        await toolActivities.waitForIdle();
-        processSessions.shutdown();
-        oauthProvider.close();
-        workspaceStore.close?.();
+        await runCleanupSteps([
+          () => sessionMonitorRoutes.close(),
+          () => nodeSaturation.close(),
+          () => modernMcpHandler.close(),
+          () => sessionLifecycle.close(),
+          () => semanticManager.close(),
+          () => codebaseMemoryManager.close(),
+          () => processSessions.shutdown(),
+          () => oauthProvider?.close(),
+          () => workspaceStore.close?.(),
+        ]);
       })();
       return closePromise;
     },
+  };
+}
+
+function mcpRequestMethods(httpMethod: string, body: unknown): string[] {
+  if (httpMethod !== "POST") return [`http/${httpMethod.toLowerCase()}`];
+  const messages = Array.isArray(body) ? body : [body];
+  return messages.flatMap((message) => {
+    if (!message || typeof message !== "object") return [];
+    const method = (message as { method?: unknown }).method;
+    return typeof method === "string" && method ? [method] : [];
+  });
+}
+
+function mcpInitializeMetadata(req: Request): {
+  clientName?: string;
+  clientVersion?: string;
+  protocolVersion?: string;
+  userAgent?: string;
+} {
+  const body = req.body;
+  const message = Array.isArray(body) ? body.find((entry) => isInitializeRequest(entry)) : body;
+  if (!message || typeof message !== "object") return {};
+  const params = (message as { params?: unknown }).params;
+  const paramsRecord = params && typeof params === "object" ? params as Record<string, unknown> : {};
+  const clientInfo = paramsRecord.clientInfo && typeof paramsRecord.clientInfo === "object"
+    ? paramsRecord.clientInfo as Record<string, unknown>
+    : {};
+  return {
+    clientName: typeof clientInfo.name === "string" ? clientInfo.name : undefined,
+    clientVersion: typeof clientInfo.version === "string" ? clientInfo.version : undefined,
+    protocolVersion: typeof paramsRecord.protocolVersion === "string" ? paramsRecord.protocolVersion : undefined,
+    userAgent: req.header("user-agent"),
   };
 }
 
@@ -998,7 +1227,7 @@ if (await isMainModule()) {
       `devspace listening on http://${config.host}:${config.port}/mcp`,
     );
     console.log(`allowed roots: ${config.allowedRoots.join(", ")}`);
-    console.log("auth: oauth owner-token flow required");
+    console.log(`auth: ${config.oauth ? "oauth owner-token flow required" : "delegated to secure tunnel"}`);
     console.log(`logging: ${config.logging.level} ${config.logging.format}`);
     console.log(`request logging: ${config.logging.requests ? "enabled" : "disabled"}`);
     console.log(`asset logging: ${config.logging.assets ? "enabled" : "disabled"}`);

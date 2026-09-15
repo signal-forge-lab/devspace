@@ -2,12 +2,12 @@
 import { createRequire } from "node:module";
 import { stdin as input, stdout as output } from "node:process";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Result as BetterResult } from "better-result";
 import * as prompts from "@clack/prompts";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { satisfies } from "semver";
 import { loadConfig } from "./config.js";
-import type { ServerConfig } from "./config.js";
 import { resolveCliWorkspaceContext } from "./cli-workspace.js";
 import {
   getLocalAgentProviderAvailabilitySnapshot,
@@ -26,7 +26,6 @@ import {
 import { createLocalAgentClient } from "./local-agent-client.js";
 import { toAgentErrorPayload, type LocalAgentError } from "./local-agent-errors.js";
 import {
-  formatAgentCommandError,
   formatAgentObservation,
   formatAgentReceipt,
   formatAgentSummary,
@@ -54,26 +53,45 @@ import {
 import { expandHomePath } from "./roots.js";
 import { readReviewRef } from "./review-checkpoints.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
-import { logEvent } from "./logger.js";
-import { pruneStaleManagedWorktrees } from "./worktree-prune.js";
+import { PRODUCT_DISPLAY_NAME } from "./branding.js";
+import { SoftPauseController } from "./soft-pause.js";
+import { registerMonitorControlRoutes } from "./monitor-control.js";
+import { PACKAGE_VERSION, SUPPORTED_NODE_RANGE } from "./version.js";
+import { errorLogFields, logEvent } from "./logger.js";
+import {
+  WORKBRIDGE_EXTENSION_TOOL_NAMES,
+  WORKBRIDGE_REVIEW_TOOL_NAME,
+  WORKBRIDGE_UPSTREAM_TOOL_MODE,
+} from "./workbridge-tool-policy.js";
+import {
+  normalizeWorkbridgeCliCommand,
+  runWorkbridgeCliCommand,
+  WORKBRIDGE_CLI_HELP_LINES,
+  workbridgeCliCommandRequiresConfiguration,
+} from "./workbridge-cli-commands.js";
 
 type Command =
   | "serve"
   | "init"
   | "doctor"
   | "config"
-  | "worktrees"
   | "agents"
   | "show-changes"
   | "help"
   | "version";
 const require = createRequire(import.meta.url);
-const SUPPORTED_NODE_RANGE = ">=20.12 <27";
+const SHUTDOWN_TIMEOUT_MS = 15_000;
 
 async function main(argv: string[]): Promise<void> {
   assertSupportedNode();
 
   const [rawCommand, ...args] = argv;
+  const workbridgeCommand = normalizeWorkbridgeCliCommand(rawCommand);
+  if (workbridgeCommand) {
+    if (workbridgeCliCommandRequiresConfiguration(workbridgeCommand)) await ensureConfigured();
+    await runWorkbridgeCliCommand(workbridgeCommand, args, fileURLToPath(import.meta.url));
+    return;
+  }
   const command = normalizeCommand(rawCommand);
 
   switch (command) {
@@ -89,9 +107,6 @@ async function main(argv: string[]): Promise<void> {
       return;
     case "config":
       runConfigCommand(args);
-      return;
-    case "worktrees":
-      await runWorktreesCommand(args);
       return;
     case "agents":
       await runAgentsCommand(args);
@@ -114,7 +129,6 @@ function normalizeCommand(command: string | undefined): Command {
     command === "init"
     || command === "doctor"
     || command === "config"
-    || command === "worktrees"
     || command === "agents"
     || command === "show-changes"
   ) return command;
@@ -134,7 +148,7 @@ async function ensureConfigured(): Promise<void> {
   if (!input.isTTY || !output.isTTY) {
     throw new Error(
       [
-        "DevSpace is not configured and this terminal is non-interactive.",
+        `${PRODUCT_DISPLAY_NAME} is not configured and this terminal is non-interactive.`,
         "",
         "Run:",
         "  devspace init",
@@ -150,16 +164,16 @@ async function ensureConfigured(): Promise<void> {
 async function runInit({ force }: { force: boolean }): Promise<void> {
   const files = loadDevspaceFiles();
   if (!force && files.configExists && files.authExists) {
-    prompts.log.info(`DevSpace is already configured at ${files.dir}`);
+    prompts.log.info(`${PRODUCT_DISPLAY_NAME} is already configured at ${files.dir}`);
     prompts.log.info("Run `devspace init --force` to update it.");
     return;
   }
 
   try {
-    prompts.intro("DevSpace setup");
+    prompts.intro(`${PRODUCT_DISPLAY_NAME} setup`);
 
     const destinationAnswer = await prompts.multiselect({
-      message: "Where do you want to use DevSpace?",
+      message: `Where will you use ${PRODUCT_DISPLAY_NAME}?`,
       options: [
         {
           value: "chatgpt",
@@ -169,7 +183,7 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
         {
           value: "coding-agents",
           label: "Coding Agents",
-          hint: "Use DevSpace from Codex, Claude Code, OpenCode, Pi, and similar tools.",
+          hint: `Use ${PRODUCT_DISPLAY_NAME} from Codex, Claude Code, OpenCode, Pi, and similar tools.`,
         },
       ],
       initialValues: files.config.server.publicBaseUrl ? ["chatgpt"] : ["coding-agents"],
@@ -184,7 +198,7 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
     if (useChatGpt) {
       const defaultRoots = files.config.workspaces.allowedRoots.join(", ") || process.cwd();
       const rootsAnswer = await textPrompt({
-        message: `Which project folders can DevSpace access? Press Enter to use ${defaultRoots}`,
+        message: `Which project folders can ${PRODUCT_DISPLAY_NAME} access? Press Enter to use ${defaultRoots}`,
         placeholder: defaultRoots,
         defaultValue: defaultRoots,
         validate: (value) => value?.trim() ? undefined : "Enter at least one project root.",
@@ -219,10 +233,7 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
     }
 
     const currentSubagents = files.config.subagents;
-    const availability = getLocalAgentProviderAvailabilitySnapshot(
-      process.env,
-      currentSubagents,
-    );
+    const availability = getLocalAgentProviderAvailabilitySnapshot();
     const configuredProviders = currentSubagents.providers
       .filter((provider) => provider.enabled)
       .map((provider) => provider.id);
@@ -231,11 +242,8 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
       : availability
           .filter((provider) => provider.available)
           .map((provider) => provider.name);
-    prompts.log.info(
-      "DevSpace can delegate work to these agents from ChatGPT or another coding agent.",
-    );
     const providerAnswer = await prompts.multiselect({
-      message: "Which agents can DevSpace use as subagents?",
+      message: "Which Coding Agents should be available?",
       options: availability.map((provider) => ({
         value: provider.name,
         label: provider.name,
@@ -271,15 +279,15 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
 
     const lines = [
       ...(allowedRoots ? [`Project folders: ${allowedRoots.join(", ")}`] : []),
-      `Subagents: ${selectedProviders.join(", ")}`,
+      `Coding Agents: ${selectedProviders.join(", ")}`,
       ...(publicBaseUrl ? [`ChatGPT connection URL: ${publicBaseUrl}/mcp`] : []),
     ];
-    prompts.note(lines.join("\n"), "DevSpace is ready");
+    prompts.note(lines.join("\n"), `${PRODUCT_DISPLAY_NAME} is ready`);
     if (useChatGpt) {
       prompts.note(
         [
           `Owner password: ${auth.ownerToken}`,
-          "Use this when ChatGPT asks you to approve DevSpace access.",
+          `Use this when ChatGPT asks you to approve ${PRODUCT_DISPLAY_NAME} access.`,
         ].join("\n"),
         "Owner password",
       );
@@ -322,73 +330,88 @@ async function serve(): Promise<void> {
     );
   }
 
-  const config = loadConfig();
-  await runStartupWorktreeCleanup(config);
   const { createServer } = await import("./server.js");
-  const { app, close, localAgentProviders } = createServer(config);
+  const config = loadConfig();
+  new SoftPauseController(config.stateDir).clear();
+  const { app, monitorApp, close } = createServer(config);
   const httpServer = app.listen(config.port, config.host, () => {
-    console.log(`devspace listening on http://${config.host}:${config.port}/mcp`);
+    console.log(`${PRODUCT_DISPLAY_NAME} listening on http://${config.host}:${config.port}/mcp`);
+    console.log(`session monitor: http://127.0.0.1:${config.monitorPort}/monitor`);
+    console.log(`version: ${PACKAGE_VERSION}`);
+    console.log(`tool surface: upstream ${WORKBRIDGE_UPSTREAM_TOOL_MODE} + review + Workbridge extensions`);
+    console.log(`review tool: ${WORKBRIDGE_REVIEW_TOOL_NAME}`);
+    console.log(`Workbridge extensions: ${WORKBRIDGE_EXTENSION_TOOL_NAMES.join(", ")}`);
+    console.log("workspace actions: registry enabled");
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`allowed roots: ${config.allowedRoots.join(", ")}`);
+    console.log(`auxiliary roots: ${config.auxiliaryRoots.join(", ") || "none"}`);
     console.log(`allowed hosts: ${config.allowedHosts.join(", ")}`);
     if (config.allowedHosts.includes("*")) {
       console.warn("warning: Host header allowlist is disabled because server.allowedHosts contains '*'");
     }
-    console.log("auth: Owner password approval required");
+    console.log(`auth: ${config.oauth ? "Owner password approval required" : "delegated to secure tunnel"}`);
     console.log(`logging: ${config.logging.level} ${config.logging.format}`);
-    console.log(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
+    console.log(`trust proxy: ${config.logging.trustProxy ? "one-hop" : "off"}`);
   });
+  const monitorHttpServer = monitorApp.listen(config.monitorPort, "127.0.0.1");
 
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    await shutdownHttpServer(httpServer, close);
-    process.exit(0);
-  };
-  const handleShutdown = () => {
-    void shutdown().catch((error) => {
-      console.error("devspace shutdown failed", error);
-      process.exit(1);
+  httpServer.ref();
+  monitorHttpServer.ref();
+
+  await new Promise<void>((resolveServe, rejectServe) => {
+    let shuttingDown = false;
+    let handleSigint: () => void;
+    let handleSigterm: () => void;
+    const removeShutdownHandlers = () => {
+      process.removeListener("SIGINT", handleSigint);
+      process.removeListener("SIGTERM", handleSigterm);
+    };
+    const shutdown = async (reason: "monitor_control" | "sigint" | "sigterm") => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logEvent(config.logging, "info", "server_shutdown_requested", { reason, pid: process.pid });
+      const timeout = setTimeout(() => {
+        logEvent(config.logging, "error", "server_shutdown_timeout", {
+          reason,
+          pid: process.pid,
+          timeoutMs: SHUTDOWN_TIMEOUT_MS,
+        });
+        process.exit(1);
+      }, SHUTDOWN_TIMEOUT_MS);
+      try {
+        await shutdownHttpServer(
+          httpServer,
+          () => shutdownHttpServer(monitorHttpServer, close),
+          (phase) => {
+            logEvent(config.logging, "info", `server_shutdown_${phase}`, {
+              reason,
+              pid: process.pid,
+            });
+          },
+        );
+        logEvent(config.logging, "info", "server_shutdown_completed", { reason, pid: process.pid });
+        resolveServe();
+      } catch (error) {
+        logEvent(config.logging, "error", "server_shutdown_failed", {
+          reason,
+          pid: process.pid,
+          ...errorLogFields(error),
+        });
+        rejectServe(error);
+      } finally {
+        clearTimeout(timeout);
+        removeShutdownHandlers();
+      }
+    };
+    handleSigint = () => { void shutdown("sigint"); };
+    handleSigterm = () => { void shutdown("sigterm"); };
+    registerMonitorControlRoutes(monitorApp, {
+      token: process.env.WORKBRIDGE_MONITOR_CONTROL_TOKEN,
+      shutdown: () => shutdown("monitor_control"),
     });
-  };
-  process.once("SIGINT", handleShutdown);
-  process.once("SIGTERM", handleShutdown);
-}
-
-async function runStartupWorktreeCleanup(config: ServerConfig): Promise<void> {
-  try {
-    const cleanup = await pruneStaleManagedWorktrees(config);
-    if (cleanup.isErr()) {
-      logEvent(config.logging, "warn", "managed_worktree_cleanup_failed", {
-        error: cleanup.error.message,
-        operation: cleanup.error.operation,
-      });
-      return;
-    }
-
-    const result = cleanup.value;
-    const preserved = result.removed.filter((entry) => entry.recoveryRef).length;
-    if (result.removed.length > 0 || result.missing.length > 0 || result.skipped.length > 0) {
-      logEvent(config.logging, "info", "managed_worktree_cleanup", {
-        removed: result.removed.length,
-        recoveryRefs: preserved,
-        missingSessions: result.missing.length,
-        skippedUntracked: result.skipped.length,
-      });
-    }
-    for (const failure of result.failed) {
-      logEvent(config.logging, "warn", "managed_worktree_cleanup_failed", {
-        workspaceId: failure.workspaceId,
-        error: failure.error.message,
-        operation: failure.error.operation,
-      });
-    }
-  } catch (error) {
-    logEvent(config.logging, "warn", "managed_worktree_cleanup_failed", {
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
+    process.once("SIGINT", handleSigint);
+    process.once("SIGTERM", handleSigterm);
+  });
 }
 
 async function runDoctor(): Promise<void> {
@@ -411,7 +434,7 @@ async function runDoctor(): Promise<void> {
     console.log(`Allowed hosts: ${config.allowedHosts.join(", ")}`);
     const providers = buildLocalAgentProviderStatuses(
       config.subagents,
-      getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
+      getLocalAgentProviderAvailabilitySnapshot(),
     );
     console.log(`Subagents: ${config.subagents.enabled ? "enabled" : "disabled"}`);
     console.log(`Subagent providers: ${formatLocalAgentProviderStatusSummary(providers)}`);
@@ -448,39 +471,10 @@ function runConfigCommand(args: string[]): void {
   console.log(`Updated ${files.configPath}`);
 }
 
-async function runWorktreesCommand(args: string[]): Promise<void> {
-  const [subcommand, ...extra] = args;
-  if (subcommand !== "prune" || extra.length > 0) {
-    throw new Error("Usage: devspace worktrees prune");
-  }
-
-  const cleanup = await pruneStaleManagedWorktrees(loadConfig());
-  if (cleanup.isErr()) {
-    console.warn(`Failed to prune managed worktrees: ${cleanup.error.message}`);
-    process.exitCode = 1;
-    return;
-  }
-
-  const result = cleanup.value;
-  const preserved = result.removed.filter((entry) => entry.recoveryRef).length;
-  console.log(`Pruned ${result.removed.length} stale managed worktree${result.removed.length === 1 ? "" : "s"}.`);
-  if (preserved > 0) console.log(`Preserved ${preserved} recovery ref${preserved === 1 ? "" : "s"}.`);
-  if (result.missing.length > 0) {
-    console.log(`Cleared ${result.missing.length} missing worktree session${result.missing.length === 1 ? "" : "s"}.`);
-  }
-  if (result.skipped.length > 0) {
-    console.log(`Skipped ${result.skipped.length} worktree${result.skipped.length === 1 ? "" : "s"} with untracked files.`);
-  }
-  for (const failure of result.failed) {
-    console.warn(`Failed to prune ${failure.workspaceId}: ${failure.error.message}`);
-  }
-  if (result.failed.length > 0) process.exitCode = 1;
-}
-
 function printHelp(): void {
   console.log(
     [
-      "DevSpace",
+      PRODUCT_DISPLAY_NAME,
       "",
       "Usage:",
       "  devspace                 Run first-time setup if needed, then start the server",
@@ -489,14 +483,12 @@ function printHelp(): void {
       "  devspace doctor          Show config, runtime, and native dependency status",
       "  devspace config get      Print persisted config",
       "  devspace config set publicBaseUrl <url|null>",
-      "  devspace worktrees prune Prune managed worktrees unused for 3 days",
+      ...WORKBRIDGE_CLI_HELP_LINES,
       "  devspace show-changes <review-ref> [--json]",
-      "  devspace agents targets [--json]  List usable subagent providers and profiles",
       "  devspace agents ls       List subagent sessions",
       "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] <prompt>",
       "  devspace agents continue <id> [--model <model>] [--effort <level>] <prompt>",
-      "  devspace agents show <id> [--json]",
-      "  devspace agents wait <id>... [--timeout <seconds>] [--json]",
+      "  devspace agents show <id>",
       "  devspace agents daemon <status|stop|logs>",
       "  devspace -v, --version   Print the installed version",
       "",
@@ -530,22 +522,19 @@ async function runAgentsCommand(args: string[]): Promise<void> {
   switch (subcommand) {
     case "ls":
     case "list":
-      await runAgentWorkflowCommand(json, () => runAgentsList(commandArgs, json));
+      await runAgentsList(commandArgs, json);
       return;
     case "run":
-      await runAgentWorkflowCommand(json, () => runAgentsRun(commandArgs, json));
+      await runAgentsRun(commandArgs, json);
       return;
     case "continue":
-      await runAgentWorkflowCommand(json, () => runAgentsContinue(commandArgs, json));
+      await runAgentsContinue(commandArgs, json);
       return;
     case "show":
-      await runAgentWorkflowCommand(json, () => runAgentsShow(commandArgs, json));
-      return;
-    case "wait":
-      await runAgentWorkflowCommand(json, () => runAgentsWait(commandArgs, json));
+      await runAgentsShow(commandArgs, json);
       return;
     case "targets":
-      await runAgentWorkflowCommand(json, () => runAgentsTargets(commandArgs, json));
+      await runAgentsTargets(commandArgs, json);
       return;
     case "daemon":
       await runAgentsDaemon(commandArgs, json);
@@ -557,7 +546,7 @@ async function runAgentsCommand(args: string[]): Promise<void> {
       printAgentsHelp();
       return;
     default:
-      writeAgentWorkflowError(`Unknown agents command: ${subcommand}`, json);
+      throw new Error(`Unknown agents command: ${subcommand}`);
   }
 }
 
@@ -568,12 +557,12 @@ async function runAgentsTargets(args: string[], json: boolean): Promise<void> {
   const profiles = await loadLocalAgentProfiles(config, scope.workspaceRoot);
   const providers = buildLocalAgentProviderStatuses(
     config.subagents,
-    getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
+    getLocalAgentProviderAvailabilitySnapshot(),
   );
   const catalog = buildLocalAgentCatalog(config.subagents, profiles, providers);
   const output = presentAgentTargetCatalog(catalog);
   if (json) printJson(output);
-  else printAgentXml(formatAgentTargetCatalog(output));
+  else console.log(formatAgentTargetCatalog(output));
 }
 
 async function runAgentsList(args: string[], json: boolean): Promise<void> {
@@ -581,7 +570,7 @@ async function runAgentsList(args: string[], json: boolean): Promise<void> {
   const config = loadConfig();
   const client = createLocalAgentClient(config);
   const result = await client.list(resolveCliWorkspaceContext(config.allowedRoots));
-  const agents = presentAgentWorkflowResult(result, json);
+  const agents = presentAgentResult(result, json);
   if (!agents) return;
 
   const summaries = agents.map(presentAgentSummary);
@@ -590,7 +579,14 @@ async function runAgentsList(args: string[], json: boolean): Promise<void> {
     return;
   }
 
-  printAgentXml(summaries.map(formatAgentSummary).join("\n"));
+  if (agents.length === 0) {
+    console.log("No subagent sessions found for this workspace.");
+    return;
+  }
+
+  for (const summary of summaries) {
+    console.log(formatAgentSummary(summary));
+  }
 }
 
 async function runAgentsRun(args: string[], json: boolean): Promise<void> {
@@ -606,14 +602,14 @@ async function runAgentsRun(args: string[], json: boolean): Promise<void> {
     model: parsed.model,
     effort: parsed.effort,
   });
-  const record = presentAgentWorkflowResult(result, json);
+  const record = presentAgentResult(result, json);
   if (!record) return;
   const receipt = presentAgentReceipt(record);
   if (json) {
     printJson(receipt);
     return;
   }
-  printAgentXml(formatAgentReceipt(receipt));
+  console.log(formatAgentReceipt(receipt));
 }
 
 async function runAgentsContinue(args: string[], json: boolean): Promise<void> {
@@ -625,14 +621,14 @@ async function runAgentsContinue(args: string[], json: boolean): Promise<void> {
     model: parsed.model,
     effort: parsed.effort,
   }, scope);
-  const record = presentAgentWorkflowResult(result, json);
+  const record = presentAgentResult(result, json);
   if (!record) return;
   const receipt = presentAgentReceipt(record);
   if (json) {
     printJson(receipt);
     return;
   }
-  printAgentXml(formatAgentReceipt(receipt));
+  console.log(formatAgentReceipt(receipt));
 }
 
 async function runAgentsShow(args: string[], json: boolean): Promise<void> {
@@ -643,60 +639,20 @@ async function runAgentsShow(args: string[], json: boolean): Promise<void> {
   const client = createLocalAgentClient(config);
   const scope = resolveCliWorkspaceContext(config.allowedRoots);
   const initial = await client.get(id, scope);
-  const record = presentAgentWorkflowResult(initial, json);
+  let record = presentAgentResult(initial, json);
   if (!record) return;
+
+  const deadline = Date.now() + 15_000;
+  while ((record.status === "starting" || record.status === "running") && Date.now() < deadline) {
+    await sleep(500);
+    const refreshed = presentAgentResult(await client.get(id, scope), json);
+    if (!refreshed) return;
+    record = refreshed;
+  }
 
   const observation = presentAgentObservation(record);
   if (json) printJson(observation);
-  else printAgentXml(formatAgentObservation(observation));
-}
-
-async function runAgentsWait(args: string[], json: boolean): Promise<void> {
-  const { ids, timeoutMs } = parseAgentsWaitArgs(args);
-  const config = loadConfig();
-  const client = createLocalAgentClient(config);
-  const scope = resolveCliWorkspaceContext(config.allowedRoots);
-  const results = presentAgentWorkflowResult(await client.wait(ids, scope, timeoutMs), json);
-  if (!results) return;
-  if (json) {
-    printJson(results);
-    return;
-  }
-  printAgentXml(results.map(formatAgentObservation).join("\n"));
-}
-
-function parseAgentsWaitArgs(args: string[]): { ids: string[]; timeoutMs?: number } {
-  const ids: string[] = [];
-  let timeoutMs: number | undefined;
-  for (let index = 0; index < args.length; index += 1) {
-    const argument = args[index]!;
-    if (argument === "--timeout") {
-      timeoutMs = parseAgentWaitTimeout(args[index + 1]);
-      index += 1;
-      continue;
-    }
-    if (argument.startsWith("--timeout=")) {
-      timeoutMs = parseAgentWaitTimeout(argument.slice("--timeout=".length));
-      continue;
-    }
-    if (argument.startsWith("-")) throw new Error(`Unknown option: ${argument}.`);
-    ids.push(argument);
-  }
-  if (ids.length === 0) {
-    throw new Error("Usage: devspace agents wait <id>... [--timeout <seconds>] [--json]");
-  }
-  return { ids, ...(timeoutMs === undefined ? {} : { timeoutMs }) };
-}
-
-function parseAgentWaitTimeout(value: string | undefined): number {
-  if (!value || !/^\d+$/.test(value)) {
-    throw new Error("Agent wait timeout must be a non-negative integer number of seconds.");
-  }
-  const timeoutMs = Number(value) * 1_000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs > 2_147_483_647) {
-    throw new Error("Agent wait timeout is too large.");
-  }
-  return timeoutMs;
+  else console.log(formatAgentObservation(observation));
 }
 
 async function runAgentsDaemon(args: string[], json: boolean): Promise<void> {
@@ -762,52 +718,24 @@ function presentAgentResult<T, E extends LocalAgentError>(
   throw new Error(result.error.message);
 }
 
-function presentAgentWorkflowResult<T, E extends LocalAgentError>(
-  result: BetterResult<T, E>,
-  json: boolean,
-): T | undefined {
-  if (result.isOk()) return result.value;
-  const error = toAgentErrorPayload(result.error);
-  if (json) printJson({ error });
-  else console.error(formatAgentCommandError(error));
-  process.exitCode = 1;
-  return undefined;
-}
-
-async function runAgentWorkflowCommand(json: boolean, command: () => Promise<void>): Promise<void> {
-  try {
-    await command();
-  } catch (error) {
-    writeAgentWorkflowError(error instanceof Error ? error.message : String(error), json);
-  }
-}
-
-function writeAgentWorkflowError(message: string, json: boolean): void {
-  const error = { code: "AGENT_COMMAND_ERROR", message, retryable: false };
-  if (json) printJson({ error });
-  else console.error(formatAgentCommandError(error));
-  process.exitCode = 1;
-}
-
-function printAgentXml(fragment: string): void {
-  if (fragment) console.log(fragment);
-}
-
 function printJson(value: unknown): void {
   console.log(JSON.stringify(value));
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
 function printAgentsHelp(): void {
   console.log(
     [
-      "DevSpace agents",
+      `${PRODUCT_DISPLAY_NAME} agents`,
       "",
       "Usage:",
       "  devspace agents ls [--json]",
       "  devspace agents run <profile-or-provider> [--model <model>] [--effort <level>] [--json] <prompt>",
       "  devspace agents continue <id> [--model <model>] [--effort <level>] [--json] <prompt>",
       "  devspace agents show <id> [--json]",
-      "  devspace agents wait <id>... [--timeout <seconds>] [--json]",
       "  devspace agents targets [--json]",
       "  devspace agents daemon <status|stop|logs> [--json]",
     ].join("\n"),
@@ -817,7 +745,7 @@ function printAgentsHelp(): void {
 function printVersion(): void {
   const packageJson = require("../package.json") as { version?: unknown };
   if (typeof packageJson.version !== "string") {
-    throw new Error("Unable to read DevSpace package version.");
+    throw new Error(`Unable to read ${PRODUCT_DISPLAY_NAME} package version.`);
   }
 
   console.log(packageJson.version);
@@ -877,7 +805,7 @@ function assertSupportedNode(): void {
 
   throw new Error(
     [
-      `DevSpace requires Node ${SUPPORTED_NODE_RANGE}.`,
+      `${PRODUCT_DISPLAY_NAME} requires Node ${SUPPORTED_NODE_RANGE}.`,
       `Current Node: ${process.version}`,
       "",
       "Install Node 22 LTS or use a version manager such as nvm, fnm, or mise.",

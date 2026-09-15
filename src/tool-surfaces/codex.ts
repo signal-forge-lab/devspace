@@ -1,9 +1,13 @@
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
+import type { ProcessSnapshot } from "../process-sessions.js";
+import { redactPathsInText, workspacePathRedactions } from "../path-redaction.js";
+import { resolveShellCommand } from "../process-platform.js";
 import {
-  MAX_PROCESS_YIELD_MS,
-  type ProcessSnapshot,
-} from "../process-sessions.js";
+  WORKBRIDGE_COMMAND_METADATA_INTENTS,
+  WORKBRIDGE_COMMAND_METADATA_RETRY_CONTEXTS,
+  WORKBRIDGE_WINDOWS_SHELL_GUIDANCE,
+} from "../workbridge-tool-registration.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
@@ -20,7 +24,7 @@ import {
 
 type CodexRegistration = (context: ToolRegistrationContext) => void;
 
-const CODEX_INSTRUCTIONS = `Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
+const CODEX_INSTRUCTIONS = `Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, and write_stdin to poll or interact with running processes. Commands run with the local user's authority and are not sandboxed; workspace validation only selects their initial working directory. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
 
 export function codexInstructions(): string {
   return CODEX_INSTRUCTIONS;
@@ -50,12 +54,12 @@ function processResult(snapshot: ProcessSnapshot): string {
 
 function processOutputSchema(): z.ZodRawShape {
   return resultOutputSchema({
-    session_id: z.number().optional(),
+    sessionId: z.number().optional(),
     running: z.boolean(),
-    exit_code: z.number().int().optional(),
+    exitCode: z.number().int().optional(),
     signal: z.string().optional(),
-    wall_time_ms: z.number().nonnegative(),
-    output_truncated: z.boolean(),
+    wallTimeMs: z.number().nonnegative(),
+    outputTruncated: z.boolean(),
   });
 }
 
@@ -66,27 +70,27 @@ function processToolResponse(snapshot: ProcessSnapshot) {
     content,
     structuredContent: {
       result,
-      session_id: snapshot.sessionId,
+      sessionId: snapshot.sessionId,
       running: snapshot.running,
-      exit_code: snapshot.exitCode,
+      exitCode: snapshot.exitCode,
       signal: snapshot.signal,
-      wall_time_ms: snapshot.wallTimeMs,
-      output_truncated: snapshot.outputTruncated,
+      wallTimeMs: snapshot.wallTimeMs,
+      outputTruncated: snapshot.outputTruncated,
     },
   };
 }
 
 function registerApplyPatchTool(context: ToolRegistrationContext): void {
-  const { server, config, workspaces } = context;
+  const { registerTool, config, workspaces } = context;
 
-  server.registerTool(
+  registerTool(
     "apply_patch",
     {
       title: "Apply patch",
       description:
-        "Apply one Codex-style patch to add, overwrite, update, delete, or move workspace files. Paths must be relative to the workspace.",
+        "Apply one Codex-style patch in a workspace. Supports adding, overwriting, updating, deleting, and moving files. Use this for all file modifications. Paths must be relative to the workspace.",
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
+        workspaceId: z.string().describe(workspaceIdDescription),
         patch: z
           .string()
           .describe(
@@ -99,22 +103,21 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
         files: z.array(
           z.object({
             path: z.string(),
-            previous_path: z.string().optional(),
+            previousPath: z.string().optional(),
             operation: z.enum(["add", "update", "delete", "move"]),
           }),
         ),
       }),
       annotations: EDIT_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, patch }) => {
+    async ({ workspaceId, patch }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
       const applied = await runLoggedToolOperation(
         config,
         { tool: "apply_patch", workspaceId },
         startedAt,
         async () => {
-          const workspace = await workspaces.getWorkspace(workspaceId);
+          const workspace = workspaces.getWorkspace(workspaceId);
           return applyPatch(workspace.root, patch);
         },
       );
@@ -128,10 +131,7 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
           result,
           additions: applied.additions,
           removals: applied.removals,
-          files: applied.files.map(({ previousPath, ...file }) => ({
-            ...file,
-            previous_path: previousPath,
-          })),
+          files: applied.files,
         },
       };
     },
@@ -139,17 +139,17 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
 }
 
 function registerCodexProcessTools(context: ToolRegistrationContext): void {
-  const { server, config, workspaces, processSessions } = context;
+  const { registerTool, config, workspaces, processSessions } = context;
 
-  server.registerTool(
+  registerTool(
     "exec_command",
     {
       title: "Execute command",
       description:
-        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
+        `Run a command with the local user's authority. Commands are not sandboxed; workspace validation only selects the initial working directory. Returns the result when it exits during the yield window, otherwise returns a sessionId for write_stdin. Use this for file inspection, tests, builds, package scripts, and long-running processes. ${WORKBRIDGE_WINDOWS_SHELL_GUIDANCE}`,
       inputSchema: {
-        workspace_id: z.string().describe(workspaceIdDescription),
-        cmd: z.string().min(1).describe("Shell command to execute."),
+        workspaceId: z.string().describe(workspaceIdDescription),
+        cmd: z.string().min(1).describe(`Shell command to execute. ${WORKBRIDGE_WINDOWS_SHELL_GUIDANCE}`),
         tty: z
           .boolean()
           .optional()
@@ -170,59 +170,70 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .max(1_000)
           .optional()
           .describe("Initial PTY height. Defaults to 24."),
-        working_directory: z
+        workingDirectory: z
           .string()
           .optional()
           .describe(
             "Working directory relative to the workspace root. Defaults to the workspace root.",
           ),
-        yield_time_ms: z
+        yieldTimeMs: z
           .number()
           .int()
           .min(0)
-          .max(MAX_PROCESS_YIELD_MS)
+          .max(30_000)
           .optional()
           .describe(
-            "Milliseconds to wait before returning a running session. Defaults to 10000, maximum 12000. Use write_stdin for work that runs longer.",
+            "Milliseconds to wait before returning a running session. Defaults to 10000.",
           ),
-        max_output_tokens: z
+        maxOutputTokens: z
           .number()
           .int()
           .positive()
           .max(100_000)
           .optional()
           .describe("Approximate output token budget. Defaults to 10000."),
+        intent: z.enum(WORKBRIDGE_COMMAND_METADATA_INTENTS).optional().describe(
+          "Optional experimental command metadata. Set the closest value when the purpose is obvious. If unsure, omit this field; do not guess.",
+        ),
+        retryContext: z.enum(WORKBRIDGE_COMMAND_METADATA_RETRY_CONTEXTS).optional().describe(
+          "Optional experimental command metadata. Use previous_host_safecheck_self_reported only when retrying after a host-side safety check or blocked tool call. If unsure, omit this field or use none; do not guess. Do not include secrets or sensitive payloads.",
+        ),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({
-      workspace_id,
+      workspaceId,
       cmd,
       tty,
       columns,
       rows,
-      working_directory,
-      yield_time_ms,
-      max_output_tokens,
+      workingDirectory,
+      yieldTimeMs,
+      maxOutputTokens,
+      intent,
+      retryContext,
     }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const workingDirectory = working_directory;
-      const yieldTimeMs = yield_time_ms;
-      const maxOutputTokens = max_output_tokens;
+      const workspace = workspaces.getWorkspace(workspaceId);
+      const redactions = workspacePathRedactions(workspace.root);
+      const displayCommand = redactPathsInText(cmd, redactions);
+      const displayWorkingDirectory = redactPathsInText(workingDirectory ?? ".", redactions);
       const snapshot = await runLoggedToolOperation(
         config,
         {
           tool: "exec_command",
           workspaceId,
-          workingDirectory: workingDirectory ?? ".",
-          command: cmd,
-          commandLength: cmd.length,
+          workingDirectory: displayWorkingDirectory,
+          command: displayCommand,
+          commandLength: displayCommand.length,
+          shell: redactPathsInText(resolveShellCommand(cmd).executable, redactions),
+          tty: Boolean(tty),
+          intent,
+          retryContext,
         },
         startedAt,
         async () => {
-          const workspace = await workspaces.getWorkspace(workspaceId);
           const cwd = await workspaces.resolveWorkingDirectory(
             workspace,
             workingDirectory,
@@ -232,6 +243,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
             command: cmd,
             cwd,
             workspaceRoot: workspace.root,
+            outputRedactions: redactions,
             tty,
             columns,
             rows,
@@ -245,19 +257,19 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     },
   );
 
-  server.registerTool(
+  registerTool(
     "write_stdin",
     {
       title: "Write to process",
       description:
-        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C.",
+        "Poll or write characters to a process returned by exec_command or run_workspace_action. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C.",
       inputSchema: {
-        workspace_id: z
+        workspaceId: z
           .string()
           .describe("Workspace identifier used to start the process."),
-        session_id: z
+        sessionId: z
           .number()
-          .describe("Process session identifier returned by exec_command."),
+          .describe("Process session identifier returned by exec_command or run_workspace_action."),
         chars: z
           .string()
           .optional()
@@ -278,16 +290,16 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .max(1_000)
           .optional()
           .describe("Resize a PTY to this height."),
-        yield_time_ms: z
+        yieldTimeMs: z
           .number()
           .int()
           .min(0)
-          .max(MAX_PROCESS_YIELD_MS)
+          .max(30_000)
           .optional()
           .describe(
-            "Milliseconds to wait for process output or completion. Maximum 12000; polling defaults to 5000 and interactive writes to 250.",
+            "Milliseconds to wait for process output or completion. Defaults to 10000.",
           ),
-        max_output_tokens: z
+        maxOutputTokens: z
           .number()
           .int()
           .positive()
@@ -299,25 +311,21 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({
-      workspace_id,
-      session_id,
+      workspaceId,
+      sessionId,
       chars,
       columns,
       rows,
-      yield_time_ms,
-      max_output_tokens,
+      yieldTimeMs,
+      maxOutputTokens,
     }) => {
       const startedAt = performance.now();
-      const workspaceId = workspace_id;
-      const sessionId = session_id;
-      const yieldTimeMs = yield_time_ms;
-      const maxOutputTokens = max_output_tokens;
       const snapshot = await runLoggedToolOperation(
         config,
         { tool: "write_stdin", workspaceId },
         startedAt,
         async () => {
-          await workspaces.getWorkspace(workspaceId);
+          workspaces.getWorkspace(workspaceId);
           return processSessions.write({
             workspaceId,
             sessionId,

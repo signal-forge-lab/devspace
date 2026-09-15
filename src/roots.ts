@@ -68,6 +68,24 @@ export async function resolveCanonicalAllowedPath(
   throw new AccessDeniedError(`Path is outside allowed roots: ${inputPath}`);
 }
 
+export async function resolveAllowedRealPath(
+  inputPath: string,
+  cwd: string,
+  allowedRoots: string[],
+): Promise<string> {
+  const absolutePath = resolveAllowedPath(inputPath, cwd, allowedRoots);
+  const realRoots = await Promise.all(
+    allowedRoots.map((root) => realpath(resolve(expandHomePath(root)))),
+  );
+  const existingRealPath = await realpathNearestExisting(absolutePath);
+
+  if (realRoots.some((root) => isPathInsideRoot(existingRealPath, root))) {
+    return absolutePath;
+  }
+
+  throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
+}
+
 export async function resolvePathInsideCanonicalRoot(
   inputPath: string,
   cwd: string,
@@ -101,6 +119,21 @@ async function canonicalizePath(path: string): Promise<string> {
         if (!isMissingPathError(lstatError)) throw lstatError;
       }
 
+      const parent = dirname(candidate);
+      if (parent === candidate) throw error;
+      candidate = parent;
+    }
+  }
+}
+
+async function realpathNearestExisting(path: string): Promise<string> {
+  let candidate = path;
+
+  for (;;) {
+    try {
+      return await realpath(candidate);
+    } catch (error) {
+      if (!isMissingPathError(error)) throw error;
       const parent = dirname(candidate);
       if (parent === candidate) throw error;
       candidate = parent;

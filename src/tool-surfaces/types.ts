@@ -14,7 +14,7 @@ export const toolNames = {
 } as const;
 
 export const workspaceIdDescription =
-  "Workspace to use. Reuse the current project's workspace_id.";
+  "Workspace to use. Reuse the current project's workspaceId.";
 
 export const WRITE_TOOL_ANNOTATIONS = {
   readOnlyHint: false,
@@ -48,6 +48,10 @@ export interface ToolLogFields {
   workingDirectory?: string;
   command?: string;
   commandLength?: number;
+  intent?: string;
+  retryContext?: string;
+  shell?: string;
+  tty?: boolean;
   success: boolean;
   durationMs: number;
   error?: string;
@@ -74,7 +78,8 @@ export interface ToolWidgetDescriptorMeta {
 }
 
 export interface ToolRegistrationContext {
-  server: Pick<McpServer, "registerTool" | "registerResource">;
+  server: McpServer;
+  registerTool: McpServer["registerTool"];
   config: ServerConfig;
   workspaces: WorkspaceRegistry;
   processSessions: ProcessSessionManager;

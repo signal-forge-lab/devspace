@@ -1,0 +1,77 @@
+{
+  "formatVersion": 3,
+  "packageVersion": "1.0.8-workbridge.4",
+  "source": "SHA-256 of canonical full in-memory MCP tools/list contracts",
+  "configuration": {
+    "toolSurface": "upstream-codex-plus-workbridge",
+    "upstreamToolMode": "codex",
+    "widgets": "off",
+    "reviewTool": "show_changes",
+    "workbridgeExtensions": [
+      "run_workspace_action",
+      "check_ao_credential_status",
+      "run_semantic_action",
+      "run_graft_action",
+      "run_codebase_memory_action"
+    ],
+    "runtimeProfileSwitching": "disabled",
+    "commandMetadata": "always",
+    "skills": "always",
+    "subagents": "disabled",
+    "disabledCapabilities": [
+      "runtime-profile-switching",
+      "subagents"
+    ],
+    "workspaceActions": "registry"
+  },
+  "tools": [
+    {
+      "name": "apply_patch",
+      "contractSha256": "3bcfc71d7c0748bc8bf41496a0a49c88d905df24a02bfbdb5c8298637997f675"
+    },
+    {
+      "name": "check_ao_credential_status",
+      "contractSha256": "8736de93833f50a7ed30fe990c9bbcbbf9c10cf544c608f58b81b7c60e779339"
+    },
+    {
+      "name": "download_artifact",
+      "contractSha256": "3db27749ec04c38119a9e8b7cc5b4c8bbe6fc187d463801793c3eb655fea905b"
+    },
+    {
+      "name": "exec_command",
+      "contractSha256": "05a37eb3f7e24548f548bd2ad38f09daa1c96dd880ec252ef40491a3925e7a6a"
+    },
+    {
+      "name": "open_workspace",
+      "contractSha256": "17f46ed88d027b5b6380083b0eafeab936b55df20c4cf0d927ed9b340407a6a7"
+    },
+    {
+      "name": "read",
+      "contractSha256": "dbba9843a7c6676e61c75385886f7cdd5e6df307c0447a785a0efd270ade6e14"
+    },
+    {
+      "name": "run_codebase_memory_action",
+      "contractSha256": "d5001389df6cf746a04293a081eca2640529880626818447757be5150f76e9d5"
+    },
+    {
+      "name": "run_graft_action",
+      "contractSha256": "9304d18acc2c8ef510e97100b7daeb9090325bfb3761ae990c6fa05956904531"
+    },
+    {
+      "name": "run_semantic_action",
+      "contractSha256": "8ba5e2e2a13b35e4a9524f43396001e32cbea8b7b8b653ee81801c332247a057"
+    },
+    {
+      "name": "run_workspace_action",
+      "contractSha256": "6e2fd32c16bf6215823910b294eb0f5b21c4646a0fda716c40a67aa0171df2b5"
+    },
+    {
+      "name": "show_changes",
+      "contractSha256": "4562bebed8477de1698f034c34a17875577d2c97776d263676714f9a6fec8d5f"
+    },
+    {
+      "name": "write_stdin",
+      "contractSha256": "932b35da29204a2d5cbf36e27ec0d86186bab58116e9fca2606761420c9c3522"
+    }
+  ]
+}

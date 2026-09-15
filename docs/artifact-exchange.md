@@ -8,19 +8,19 @@ directly into an open workspace. Enable the tool with
 
 ```text
 open_workspace
-  -> download_artifact({ file, workspace_id, path })
+  -> download_artifact({ file, workspaceId, path })
   -> { path }
 ```
 
 1. Open the project with `open_workspace`.
-2. Pass the host-provided native `file`, the returned `workspace_id`, and an
+2. Pass the host-provided native `file`, the returned `workspaceId`, and an
    unused workspace-relative `path` to `download_artifact`.
 3. Use the returned path with the ordinary DevSpace filesystem tools.
 
 ```text
 download_artifact({
   file: <native file value supplied by the MCP host>,
-  workspace_id: "ws_123",
+  workspaceId: "ws_123",
   path: "public/images/generated-image.png"
 })
 ```
@@ -38,12 +38,38 @@ Malformed references, unknown fields, absolute paths, traversal, and symlinked
 parents are rejected.
 
 Downloads are streamed under `artifacts.maxFileBytes` and published without
-overwriting an existing destination. The tool is available on Linux and
-Windows. Linux uses descriptor-anchored directory operations. Windows pins
-each destination directory with native handles that reject reparse points and
-prevent rename/replacement while the transfer is in progress. macOS and BSD
-remain unsupported.
+overwriting an existing destination. Linux uses descriptor-anchored directory
+operations. Windows pins each destination directory with native handles that
+reject reparse points and prevent rename/replacement while the transfer is in
+progress. macOS and BSD remain unsupported.
 
 On POSIX filesystems the partial is created with mode `0600`. Windows file
 permissions follow the destination directory's ACL inheritance rather than
 POSIX mode bits.
+
+## Publish a small workspace file
+
+Use the existing `run_workspace_action` tool to return an existing small file
+to the MCP host. This does not add another MCP tool.
+
+```text
+run_workspace_action({
+  workspaceId: "ws_123",
+  action: "publish_artifact",
+  preset: "embedded_file",
+  parameters: { path: "dist/generated-image.png" }
+})
+```
+
+`embedded_file` accepts a regular workspace file up to 10 MiB, validates that
+the path stays inside the workspace without symlink traversal, reads the file
+through a stable file handle, computes SHA-256, and returns an MCP embedded
+resource. Common image, PDF, ZIP, JSON, and text extensions receive a MIME hint;
+other files use `application/octet-stream`.
+
+The existing `embedded_zip` preset remains available and additionally requires
+a `.zip` path and ZIP signature. Binary Base64 is carried only in the MCP
+embedded-resource payload; it must not be printed through `exec_command`.
+
+Large-file ResourceLink transport is not part of this implementation and
+remains an experimental follow-up.

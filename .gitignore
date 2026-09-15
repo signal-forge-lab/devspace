@@ -2,5 +2,12 @@ node_modules/
 dist/
 releases/
 .devspace-dev/
+.codex/
+.devspace/
+logs/
+reports/
+desktop/monitor/release/
+.workbridge/
+workbridge-oauth-debug.jsonl
 .env
 *.log

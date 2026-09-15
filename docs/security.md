@@ -96,7 +96,7 @@ sessions.
 
 Native file download is an opt-in, one-shot transfer into an already-open
 workspace. `download_artifact` accepts the MCP host's native file value, the
-`workspace_id` returned by `open_workspace`, and an unused relative destination
+`workspaceId` returned by `open_workspace`, and an unused relative destination
 path. It returns only the workspace-relative path and does not create a
 persistent artifact service or reusable artifact ID.
 
@@ -113,6 +113,19 @@ open while Node performs the path-based write and publication operations. On
 POSIX systems the partial is created with mode `0600`; Windows permissions
 follow inherited ACLs. DevSpace does not extract or execute transferred
 content.
+
+## Workspace File Publication
+
+`run_workspace_action` can publish an existing small workspace file through the
+`publish_artifact` action. `embedded_file` uses the same workspace-containment,
+symlink rejection, bounded read, file-identity, and SHA-256 checks as the
+existing `embedded_zip` path. `embedded_zip` keeps its additional ZIP extension
+and signature validation.
+
+The publication action is read-only with respect to the workspace and is capped
+at 10 MiB. The Base64 representation exists only inside the MCP embedded
+resource payload; Workbridge does not print it to shell output or logs. Large
+ResourceLink-style publication is intentionally not enabled by this path.
 
 ## Logs
 

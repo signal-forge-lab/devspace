@@ -27,6 +27,7 @@ export interface LoadedSkills {
 export interface SkillReadResolution {
   absolutePath: string;
   skill: Skill;
+  isSkillFile: boolean;
 }
 
 const SUBAGENTS_SKILL_NAME = "subagents";
@@ -137,6 +138,7 @@ function withoutSubagentsSkill(result: LoadSkillsResult): LoadedSkills {
 
 export function resolveSkillReadPath(
   skills: Skill[],
+  activatedSkillDirs: Set<string>,
   inputPath: string,
 ): SkillReadResolution | undefined {
   const absolutePath = resolve(expandHomePath(inputPath));
@@ -144,18 +146,26 @@ export function resolveSkillReadPath(
   for (const skill of skills) {
     const skillFilePath = resolve(skill.filePath);
     if (absolutePath === skillFilePath) {
-      return { absolutePath, skill };
+      return { absolutePath, skill, isSkillFile: true };
     }
   }
 
   for (const skill of skills) {
     const baseDir = resolve(skill.baseDir);
+    if (!activatedSkillDirs.has(baseDir)) continue;
     if (!isPathInsideRoot(absolutePath, baseDir)) continue;
 
-    return { absolutePath, skill };
+    return { absolutePath, skill, isSkillFile: false };
   }
 
   return undefined;
+}
+
+export function markSkillActivated(
+  activatedSkillDirs: Set<string>,
+  skill: Skill,
+): void {
+  activatedSkillDirs.add(resolve(skill.baseDir));
 }
 
 export function formatPathForPrompt(path: string): string {
