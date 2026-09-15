@@ -100,6 +100,7 @@ try {
   assert.equal(configured.agentDir, resolve(homedir(), "agent"));
   assert.equal(configured.subagents.enabled, false);
   assert.equal(configured.oauth?.ownerToken, "persisted-owner-token-long-enough");
+  assert.equal(configured.oauthAuthority?.ownerToken, "persisted-owner-token-long-enough");
   assert.equal(configured.oauth?.accessTokenTtlSeconds, 120);
   assert.deepEqual(configured.oauth?.scopes, ["devspace", "admin"]);
   assert.equal(configured.logging.level, "debug");
@@ -124,6 +125,17 @@ try {
   const tunnelConfig = loadConfig({ DEVSPACE_CONFIG_DIR: tunnelDir });
   assert.equal(tunnelConfig.mcpConnectionMode, "openai-secure-mcp-tunnel");
   assert.equal(tunnelConfig.oauth, undefined);
+  assert.equal(tunnelConfig.oauthAuthority, undefined);
+
+  const tunnelWithAuthority = loadConfig({
+    DEVSPACE_CONFIG_DIR: tunnelDir,
+    DEVSPACE_OAUTH_OWNER_TOKEN: "tunnel-owner-token-that-is-long-enough",
+  });
+  assert.equal(tunnelWithAuthority.oauth, undefined);
+  assert.equal(
+    tunnelWithAuthority.oauthAuthority?.ownerToken,
+    "tunnel-owner-token-that-is-long-enough",
+  );
 } finally {
   rmSync(tunnelDir, { recursive: true, force: true });
 }

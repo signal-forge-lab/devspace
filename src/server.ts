@@ -36,6 +36,7 @@ import {
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { registerLocalOAuthIntrospection } from "./oauth-introspection.js";
 import { SoftPauseController } from "./soft-pause.js";
 import {
   McpSessionRegistry,
@@ -876,9 +877,11 @@ export function createServer(
   const modernMcpRequestContext = new AsyncLocalStorage<symbol>();
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
-  const oauthProvider = config.oauth
-    ? new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir)
+  const oauthAuthority = config.oauthAuthority ?? config.oauth;
+  const oauthProvider = oauthAuthority
+    ? new SingleUserOAuthProvider(oauthAuthority, mcpUrl, config.stateDir)
     : undefined;
+  registerLocalOAuthIntrospection(monitorApp, oauthProvider);
   const bearerAuth = oauthProvider && config.oauth
     ? requireBearerAuth({
         verifier: oauthProvider,
@@ -977,17 +980,17 @@ export function createServer(
     next();
   });
 
-  if (oauthProvider && config.oauth) {
-    app.use(
-      mcpAuthRouter({
-        provider: oauthProvider,
-        issuerUrl: new URL(config.publicBaseUrl),
-        baseUrl: new URL(config.publicBaseUrl),
-        resourceServerUrl,
-        scopesSupported: config.oauth.scopes,
-        resourceName: PRODUCT_DISPLAY_NAME,
-      }),
-    );
+  if (oauthProvider && oauthAuthority) {
+    const authRouter = mcpAuthRouter({
+      provider: oauthProvider,
+      issuerUrl: new URL(config.publicBaseUrl),
+      baseUrl: new URL(config.publicBaseUrl),
+      resourceServerUrl,
+      scopesSupported: oauthAuthority.scopes,
+      resourceName: PRODUCT_DISPLAY_NAME,
+    });
+    if (config.oauth) app.use(authRouter);
+    else monitorApp.use(authRouter);
   }
 
   app.options("/mcp-app-assets/{*asset}", (_req, res) => {

@@ -34,6 +34,7 @@ export interface ServerConfig {
   port: number;
   monitorPort: number;
   oauth?: OAuthConfig;
+  oauthAuthority?: OAuthConfig;
   allowedRoots: string[];
   auxiliaryRoots: string[];
   allowedHosts: string[];
@@ -100,15 +101,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     ...stored.server.allowedHosts,
   ];
   const ownerToken = env.DEVSPACE_OAUTH_OWNER_TOKEN ?? files.auth.ownerToken;
+  const oauthAuthority = ownerToken
+    ? createOAuthConfig(env, stored.oauth, ownerToken, files.auth.clientRegistrationKey)
+    : undefined;
+  if (mcpConnectionMode !== "openai-secure-mcp-tunnel" && !oauthAuthority) {
+    throw new Error("OAuth owner token is required for public-url mode.");
+  }
 
   return {
     configDir: files.dir,
     host,
     port,
     monitorPort,
-    oauth: mcpConnectionMode === "openai-secure-mcp-tunnel"
-      ? undefined
-      : createOAuthConfig(env, stored.oauth, ownerToken, files.auth.clientRegistrationKey),
+    oauth: mcpConnectionMode === "openai-secure-mcp-tunnel" ? undefined : oauthAuthority,
+    oauthAuthority,
     allowedRoots,
     auxiliaryRoots,
     allowedHosts: env.DEVSPACE_ALLOWED_HOSTS
