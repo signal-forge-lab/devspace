@@ -38,7 +38,22 @@ function runChecked(command, args, cwd) {
   }
 }
 
-export function launchMonitor({
+export function waitForSpawn(child) {
+  return new Promise((resolve, reject) => {
+    const onSpawn = () => {
+      child.off("error", onError);
+      resolve();
+    };
+    const onError = (error) => {
+      child.off("spawn", onSpawn);
+      reject(error);
+    };
+    child.once("spawn", onSpawn);
+    child.once("error", onError);
+  });
+}
+
+export async function launchMonitor({
   projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
   platform = process.platform,
 } = {}) {
@@ -73,15 +88,14 @@ export function launchMonitor({
     detached: true,
     stdio: "ignore",
   });
+  await waitForSpawn(child);
   child.unref();
   process.stdout.write(`Workbridge Tauri Monitor started independently. PID: ${child.pid}\n`);
 }
 
 if (path.resolve(process.argv[1] || "") === fileURLToPath(import.meta.url)) {
-  try {
-    launchMonitor();
-  } catch (error) {
+  launchMonitor().catch((error) => {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;
-  }
+  });
 }

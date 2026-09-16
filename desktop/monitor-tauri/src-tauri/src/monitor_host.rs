@@ -349,22 +349,26 @@ impl MemoryState {
             .last_sample_at
             .is_none_or(|last| last.elapsed() >= MEMORY_SAMPLE_INTERVAL);
         if due {
-            let sample = desktop_memory_snapshot(std::process::id(), self.peak_working_set_bytes)?;
-            if let Some(total) = sample.get("workingSetBytes").and_then(Value::as_u64) {
-                self.peak_working_set_bytes = self.peak_working_set_bytes.max(total);
-            }
-            let mut sample = sample;
-            if let Some(object) = sample.as_object_mut() {
-                object.insert(
-                    "peakWorkingSetBytes".to_string(),
-                    Value::from(self.peak_working_set_bytes),
-                );
-            }
+            let mut sample = desktop_memory_snapshot(std::process::id(), self.peak_working_set_bytes)?;
+            update_peak_working_set(&mut sample, &mut self.peak_working_set_bytes);
             self.last_sample_at = Some(Instant::now());
             self.logger.record(&sample, runtime_status);
             self.desktop_memory = Some(sample);
         }
         Ok(self.desktop_memory.clone())
+    }
+}
+
+fn update_peak_working_set(sample: &mut Value, peak_working_set_bytes: &mut u64) {
+    let Some(total) = sample.get("workingSetBytes").and_then(Value::as_u64) else {
+        return;
+    };
+    *peak_working_set_bytes = (*peak_working_set_bytes).max(total);
+    if let Some(object) = sample.as_object_mut() {
+        object.insert(
+            "peakWorkingSetBytes".to_string(),
+            Value::from(*peak_working_set_bytes),
+        );
     }
 }
 
@@ -1477,9 +1481,15 @@ mod tests {
 
     #[test]
     fn unavailable_desktop_memory_is_non_fatal_and_explicit() {
-        let snapshot = unavailable_desktop_memory_snapshot();
+        let mut snapshot = unavailable_desktop_memory_snapshot();
+        let mut peak_working_set_bytes = 42;
+        update_peak_working_set(&mut snapshot, &mut peak_working_set_bytes);
         assert_eq!(snapshot.get("complete").and_then(Value::as_bool), Some(false));
         assert!(snapshot.get("workingSetBytes").is_some_and(Value::is_null));
+        assert!(snapshot
+            .get("peakWorkingSetBytes")
+            .is_some_and(Value::is_null));
+        assert_eq!(peak_working_set_bytes, 42);
         assert_eq!(
             snapshot
                 .get("processes")

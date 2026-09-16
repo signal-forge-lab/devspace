@@ -83,7 +83,7 @@
     "coverage:critical": "c8 --config c8.critical.config.json pnpm test",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "maintenance:worktrees": "node scripts/worktree-hygiene.mjs",
-    "verify:rebase": "pnpm typecheck && pnpm lint && pnpm baseline:tools:check && pnpm test && pnpm test:powershell && pnpm build && pnpm test:serve-lifecycle && git diff --check && pnpm maintenance:worktrees -- --check"
+    "verify:rebase": "pnpm typecheck && pnpm lint && pnpm baseline:tools:check && pnpm test && pnpm test:powershell && pnpm tunnel:test && pnpm monitor:tauri:test && pnpm build && pnpm test:serve-lifecycle && git diff --check && pnpm maintenance:worktrees -- --check"
   },
   "keywords": [],
   "author": "",

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import path from "node:path";
 import {
   monitorExecutable,
   monitorHostBuildInvocation,
+  waitForSpawn,
 } from "./launch-monitor-tauri.mjs";
 
 const root = path.resolve("C:/workbridge");
@@ -19,5 +21,15 @@ assert.deepEqual(monitorHostBuildInvocation("darwin"), {
   args: ["run", "build:host", "--prefix", "desktop/monitor-tauri"],
 });
 assert.throws(() => monitorHostBuildInvocation("linux"), /macOS/);
+
+const spawned = new EventEmitter();
+const spawnedPromise = waitForSpawn(spawned);
+spawned.emit("spawn");
+await spawnedPromise;
+
+const failed = new EventEmitter();
+const failedPromise = waitForSpawn(failed);
+failed.emit("error", new Error("spawn failed"));
+await assert.rejects(failedPromise, /spawn failed/);
 
 console.log("portable Tauri launcher tests passed");

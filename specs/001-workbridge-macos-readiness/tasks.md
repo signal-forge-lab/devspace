@@ -14,8 +14,8 @@
 - Tauri control helper tests: PASS.
 - Tauri Rust tests: 16 PASS / 0 FAIL on the current Windows host.
 - Desktop supervisor tests: PASS.
-- Repository `verify:rebase`: typecheck, lint, tool-schema baseline, 193 source tests (186 PASS / 7 platform SKIP), PowerShell tests, build, serve lifecycle, and `git diff --check` all PASS.
-- The final hygiene sub-step reports one pre-existing integrated `feat/lomway-oauth-introspection` managed worktree outside this feature. It was not removed because that belongs to another task; this feature worktree is correctly reported as `keep-dirty` while under development.
+- Repository `verify:rebase`: typecheck, lint, tool-schema baseline, 195 source tests (188 PASS / 0 FAIL / 7 platform SKIP), PowerShell tests, Secure Tunnel tests, Tauri Monitor tests, build, serve lifecycle, and `git diff --check` all PASS.
+- The macOS-readiness feature worktree and feature branch were removed after local canonical integration. The final hygiene sub-step still reports one pre-existing integrated `feat/lomway-oauth-introspection` managed worktree outside this feature; it was not removed because that belongs to another task.
 
 ## Device-gated follow-up
 
