@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-const CONFIG_SNAPSHOT_SCHEMA_VERSION = "workbridge_local_action_trigger_config_v1";
+const CONFIG_SNAPSHOT_SCHEMA_VERSION = "workbridge_local_action_trigger_config_v2";
+const LEGACY_CONFIG_SNAPSHOT_SCHEMA_VERSION = "workbridge_local_action_trigger_config_v1";
 const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 
 export interface WindowsLocalActionTriggerScheduleInput {
@@ -12,6 +13,7 @@ export interface WindowsLocalActionTriggerScheduleInput {
   triggerId: string;
   fireAtUtc: string;
   expiresAtUtc: string;
+  runtimeWorktreePath?: string;
   workerCommand: string;
   workerArgs: readonly string[];
 }
@@ -42,6 +44,7 @@ export async function scheduleWindowsLocalActionTrigger(
     schemaVersion: CONFIG_SNAPSHOT_SCHEMA_VERSION,
     stateDir: resolve(input.stateDir),
     allowedRoots: input.allowedRoots.map((root) => resolve(root)),
+    ...(input.runtimeWorktreePath ? { runtimeWorktreePath: resolve(input.runtimeWorktreePath) } : {}),
   };
   const configBytes = canonicalConfigSnapshotBytes(configSnapshot);
   const configSnapshotSha256 = sha256Bytes(configBytes);
@@ -61,7 +64,7 @@ export async function scheduleWindowsLocalActionTrigger(
 export async function loadWindowsLocalActionTriggerConfigSnapshot(
   snapshotPath: string,
   expectedSha256: string,
-): Promise<{ allowedRoots: string[]; stateDir: string }> {
+): Promise<{ allowedRoots: string[]; stateDir: string; runtimeWorktreePath?: string }> {
   if (!SHA256_PATTERN.test(expectedSha256)) {
     throw new Error("Windows local action trigger config snapshot SHA-256 is invalid.");
   }
@@ -80,10 +83,18 @@ export async function loadWindowsLocalActionTriggerConfigSnapshot(
   }
   const record = parsed as Record<string, unknown>;
   const keys = Object.keys(record).sort();
-  if (keys.join(",") !== "allowedRoots,schemaVersion,stateDir") {
+  const schemaVersion = record.schemaVersion;
+  const legacyKeys = "allowedRoots,schemaVersion,stateDir";
+  const currentKeys = "allowedRoots,runtimeWorktreePath,schemaVersion,stateDir";
+  if (schemaVersion === LEGACY_CONFIG_SNAPSHOT_SCHEMA_VERSION && keys.join(",") !== legacyKeys) {
     throw new Error("Windows local action trigger config snapshot keys mismatch.");
   }
-  if (record.schemaVersion !== CONFIG_SNAPSHOT_SCHEMA_VERSION) {
+  if (schemaVersion === CONFIG_SNAPSHOT_SCHEMA_VERSION &&
+      keys.join(",") !== legacyKeys && keys.join(",") !== currentKeys) {
+    throw new Error("Windows local action trigger config snapshot keys mismatch.");
+  }
+  if (schemaVersion !== CONFIG_SNAPSHOT_SCHEMA_VERSION &&
+      schemaVersion !== LEGACY_CONFIG_SNAPSHOT_SCHEMA_VERSION) {
     throw new Error("Windows local action trigger config snapshot schema is not supported.");
   }
   if (typeof record.stateDir !== "string" || !isAbsolute(record.stateDir)) {
@@ -93,10 +104,17 @@ export async function loadWindowsLocalActionTriggerConfigSnapshot(
       record.allowedRoots.some((root) => typeof root !== "string" || !isAbsolute(root))) {
     throw new Error("Windows local action trigger config snapshot allowedRoots are invalid.");
   }
+  if (record.runtimeWorktreePath !== undefined &&
+      (typeof record.runtimeWorktreePath !== "string" || !isAbsolute(record.runtimeWorktreePath))) {
+    throw new Error("Windows local action trigger config snapshot runtimeWorktreePath must be absolute.");
+  }
   const snapshot = {
-    schemaVersion: CONFIG_SNAPSHOT_SCHEMA_VERSION,
+    schemaVersion,
     stateDir: resolve(record.stateDir),
     allowedRoots: record.allowedRoots.map((root) => resolve(root as string)),
+    ...(typeof record.runtimeWorktreePath === "string"
+      ? { runtimeWorktreePath: resolve(record.runtimeWorktreePath) }
+      : {}),
   };
   if (!bytes.equals(canonicalConfigSnapshotBytes(snapshot))) {
     throw new Error("Windows local action trigger config snapshot must use canonical JSON bytes.");
@@ -106,7 +124,48 @@ export async function loadWindowsLocalActionTriggerConfigSnapshot(
   if (!relativePath || relativePath.startsWith("..") || isAbsolute(relativePath)) {
     throw new Error("Windows local action trigger config snapshot path is outside its state directory.");
   }
-  return { allowedRoots: snapshot.allowedRoots, stateDir: snapshot.stateDir };
+  return {
+    allowedRoots: snapshot.allowedRoots,
+    stateDir: snapshot.stateDir,
+    ...(snapshot.runtimeWorktreePath ? { runtimeWorktreePath: snapshot.runtimeWorktreePath } : {}),
+  };
+}
+
+export async function protectWindowsLocalActionTriggerRuntimeWorktree(
+  currentCliPath: string,
+  triggerId: string,
+): Promise<string | undefined> {
+  const cliDirectory = dirname(resolve(currentCliPath));
+  let worktreeRoot: string;
+  let gitDir: string;
+  let commonGitDir: string;
+  try {
+    worktreeRoot = (await execFileText("git", ["-C", cliDirectory, "rev-parse", "--show-toplevel"])).trim();
+    const rawGitDir = (await execFileText("git", ["-C", cliDirectory, "rev-parse", "--git-dir"])).trim();
+    const rawCommonGitDir = (await execFileText("git", ["-C", cliDirectory, "rev-parse", "--git-common-dir"])).trim();
+    gitDir = resolveGitPath(cliDirectory, rawGitDir);
+    commonGitDir = resolveGitPath(cliDirectory, rawCommonGitDir);
+  } catch (error) {
+    const managedWorktreeMarker = `${sep}.workbridge${sep}worktrees${sep}`.toLowerCase();
+    if (resolve(currentCliPath).toLowerCase().includes(managedWorktreeMarker)) throw error;
+    return undefined;
+  }
+  if (gitDir.toLowerCase() === commonGitDir.toLowerCase()) return undefined;
+  worktreeRoot = resolve(worktreeRoot);
+  await execFileText("git", [
+    "-C", worktreeRoot,
+    "worktree", "lock",
+    "--reason", `Workbridge local action trigger ${triggerId}`,
+    worktreeRoot,
+  ]);
+  return worktreeRoot;
+}
+
+export async function releaseWindowsLocalActionTriggerRuntimeWorktree(
+  runtimeWorktreePath: string,
+): Promise<void> {
+  const worktreeRoot = resolve(runtimeWorktreePath);
+  await execFileText("git", ["-C", worktreeRoot, "worktree", "unlock", worktreeRoot]);
 }
 
 function buildTaskXml(input: WindowsLocalActionTriggerScheduleInput, userId: string): string {
@@ -197,6 +256,10 @@ function encodeTaskXml(value: string): Buffer {
     Buffer.from([0xff, 0xfe]),
     Buffer.from(value, "utf16le"),
   ]);
+}
+
+function resolveGitPath(cwd: string, value: string): string {
+  return isAbsolute(value) ? resolve(value) : resolve(cwd, value);
 }
 
 function sha256Bytes(value: Uint8Array): string {

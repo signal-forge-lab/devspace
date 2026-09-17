@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import {
   allowedRootsIdentity,
   armLocalActionTrigger,
@@ -18,11 +20,14 @@ import {
 } from "./local-action-trigger.js";
 import {
   loadWindowsLocalActionTriggerConfigSnapshot,
+  protectWindowsLocalActionTriggerRuntimeWorktree,
+  releaseWindowsLocalActionTriggerRuntimeWorktree,
   scheduleWindowsLocalActionTrigger,
 } from "./local-action-trigger-windows.js";
 import type { ResolvedWorkspaceAction } from "./workspace-actions.js";
 
 const root = await mkdtemp(join(tmpdir(), "workbridge-local-action-trigger-test-"));
+const execFileAsync = promisify(execFile);
 
 try {
   const projectRoot = join(root, "project");
@@ -207,6 +212,12 @@ try {
       spawned = { command, args: [...args], options: { ...options } };
       return { pid: 456, unref: () => undefined };
     },
+    protectWindowsRuntime: async () => {
+      throw new Error("non-Windows arm must not protect a Windows runtime");
+    },
+    releaseWindowsRuntime: async () => {
+      throw new Error("non-Windows arm must not release a Windows runtime");
+    },
     scheduleWindowsWorker: async () => {
       throw new Error("non-Windows arm must not use Task Scheduler");
     },
@@ -228,6 +239,7 @@ try {
     | {
         workerCommand: string;
         workerArgs: readonly string[];
+        runtimeWorktreePath?: string;
         triggerId: string;
         fireAtUtc: string;
         expiresAtUtc: string;
@@ -244,6 +256,10 @@ try {
     spawnWorker: () => {
       throw new Error("Windows arm must not spawn a detached waiting worker");
     },
+    protectWindowsRuntime: async () => join(root, "runtime-worktree"),
+    releaseWindowsRuntime: async () => {
+      throw new Error("successful arm must keep its runtime worktree protected");
+    },
     scheduleWindowsWorker: async (input) => {
       scheduled = input;
       return {
@@ -258,6 +274,7 @@ try {
   assert.equal(scheduled.triggerId, baseManifest.triggerId);
   assert.equal(scheduled.fireAtUtc, baseManifest.fireAtUtc);
   assert.equal(scheduled.expiresAtUtc, baseManifest.expiresAtUtc);
+  assert.equal(scheduled.runtimeWorktreePath, join(root, "runtime-worktree"));
   assert.equal(windowsArmed.transport, "windows_task_scheduler");
   assert.equal(windowsArmed.machineRestartPersistence, true);
   assert.equal(windowsArmed.taskName, "Workbridge-LocalActionTrigger-d66-test-trigger");
@@ -267,6 +284,7 @@ try {
   const scheduledTask = await scheduleWindowsLocalActionTrigger({
     stateDir,
     allowedRoots: config.allowedRoots,
+    runtimeWorktreePath: join(root, "runtime-worktree"),
     triggerId: "scheduler-xml-test",
     fireAtUtc: "2026-08-17T20:15:00.000Z",
     expiresAtUtc: "2026-08-17T20:30:00.000Z",
@@ -307,7 +325,10 @@ try {
     scheduledTask.configSnapshotPath,
     scheduledTask.configSnapshotSha256,
   );
-  assert.deepEqual(snapshot, config);
+  assert.deepEqual(snapshot, {
+    ...config,
+    runtimeWorktreePath: join(root, "runtime-worktree"),
+  });
   await writeFile(scheduledTask.configSnapshotPath, "{}\n", "utf8");
   await assert.rejects(
     loadWindowsLocalActionTriggerConfigSnapshot(
@@ -316,6 +337,32 @@ try {
     ),
     /SHA-256 mismatch/,
   );
+
+  const runtimeRepo = join(root, "runtime-repo");
+  const runtimeWorktree = join(root, "runtime-linked-worktree");
+  await mkdir(runtimeRepo, { recursive: true });
+  await execFileAsync("git", ["init", runtimeRepo]);
+  await writeFile(join(runtimeRepo, "package.json"), "{}\n", "utf8");
+  await execFileAsync("git", ["-C", runtimeRepo, "add", "package.json"]);
+  await execFileAsync("git", [
+    "-C", runtimeRepo,
+    "-c", "user.name=Workbridge Test",
+    "-c", "user.email=workbridge-test@example.invalid",
+    "commit", "-m", "fixture",
+  ]);
+  await execFileAsync("git", ["-C", runtimeRepo, "worktree", "add", "--detach", runtimeWorktree, "HEAD"]);
+  const protectedRuntime = await protectWindowsLocalActionTriggerRuntimeWorktree(
+    join(runtimeWorktree, "package.json"),
+    "runtime-lock-test",
+  );
+  assert.equal(protectedRuntime, runtimeWorktree);
+  await assert.rejects(
+    execFileAsync("git", ["-C", runtimeRepo, "worktree", "remove", "--force", runtimeWorktree]),
+    /locked working tree/,
+  );
+  await releaseWindowsLocalActionTriggerRuntimeWorktree(runtimeWorktree);
+  await execFileAsync("git", ["-C", runtimeRepo, "worktree", "remove", "--force", runtimeWorktree]);
+
   assert.throws(
     () => parseLocalActionTriggerWorkerArgs([
       "--manifest", manifestPath,

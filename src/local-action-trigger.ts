@@ -19,6 +19,8 @@ import {
   type WorkspaceActionProcessContext,
 } from "./workspace-action-process-runner.js";
 import {
+  protectWindowsLocalActionTriggerRuntimeWorktree,
+  releaseWindowsLocalActionTriggerRuntimeWorktree,
   scheduleWindowsLocalActionTrigger,
   type WindowsLocalActionTriggerScheduleInput,
 } from "./local-action-trigger-windows.js";
@@ -131,6 +133,8 @@ interface SpawnedProcess {
 export interface LocalActionTriggerArmRuntime {
   platform: NodeJS.Platform;
   spawnWorker(command: string, args: readonly string[], options: SpawnOptions): SpawnedProcess;
+  protectWindowsRuntime(currentCliPath: string, triggerId: string): Promise<string | undefined>;
+  releaseWindowsRuntime(runtimeWorktreePath: string): Promise<void>;
   scheduleWindowsWorker(input: WindowsLocalActionTriggerScheduleInput): Promise<{
     taskName: string;
     taskXmlPath: string;
@@ -313,21 +317,41 @@ export async function armLocalActionTrigger(
 }> {
   const loaded = await loadLocalActionTriggerManifest(input);
   if (runtime.platform === "win32") {
+    const runtimeWorktreePath = await runtime.protectWindowsRuntime(
+      input.currentCliPath,
+      loaded.manifest.triggerId,
+    );
     const workerArgs = cliNodeArguments(input.currentCliPath, [
       "__local-action-trigger-worker",
       "--manifest", loaded.manifestPath,
       "--manifest-sha256", loaded.manifestSha256,
       "--launch-mode", "windows_task_scheduler",
     ]);
-    const scheduled = await runtime.scheduleWindowsWorker({
-      stateDir: input.config.stateDir,
-      allowedRoots: input.config.allowedRoots,
-      triggerId: loaded.manifest.triggerId,
-      fireAtUtc: loaded.manifest.fireAtUtc,
-      expiresAtUtc: loaded.manifest.expiresAtUtc,
-      workerCommand: process.execPath,
-      workerArgs,
-    });
+    let scheduled: Awaited<ReturnType<LocalActionTriggerArmRuntime["scheduleWindowsWorker"]>>;
+    try {
+      scheduled = await runtime.scheduleWindowsWorker({
+        stateDir: input.config.stateDir,
+        allowedRoots: input.config.allowedRoots,
+        triggerId: loaded.manifest.triggerId,
+        fireAtUtc: loaded.manifest.fireAtUtc,
+        expiresAtUtc: loaded.manifest.expiresAtUtc,
+        runtimeWorktreePath,
+        workerCommand: process.execPath,
+        workerArgs,
+      });
+    } catch (error) {
+      if (runtimeWorktreePath) {
+        try {
+          await runtime.releaseWindowsRuntime(runtimeWorktreePath);
+        } catch (releaseError) {
+          throw new AggregateError(
+            [error, releaseError],
+            "Windows local action trigger arm failed and its runtime worktree could not be unlocked.",
+          );
+        }
+      }
+      throw error;
+    }
     return {
       ...scheduled,
       triggerId: loaded.manifest.triggerId,
@@ -832,6 +856,8 @@ function cliNodeArguments(cliPath: string, args: readonly string[]): string[] {
 const defaultArmRuntime: LocalActionTriggerArmRuntime = {
   platform: process.platform,
   spawnWorker: (command, args, options) => spawn(command, args, options),
+  protectWindowsRuntime: protectWindowsLocalActionTriggerRuntimeWorktree,
+  releaseWindowsRuntime: releaseWindowsLocalActionTriggerRuntimeWorktree,
   scheduleWindowsWorker: scheduleWindowsLocalActionTrigger,
 };
 

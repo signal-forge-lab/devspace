@@ -7,7 +7,10 @@ import {
   resolveLocalActionTrigger,
   runLocalActionTriggerWorker,
 } from "./local-action-trigger.js";
-import { loadWindowsLocalActionTriggerConfigSnapshot } from "./local-action-trigger-windows.js";
+import {
+  loadWindowsLocalActionTriggerConfigSnapshot,
+  releaseWindowsLocalActionTriggerRuntimeWorktree,
+} from "./local-action-trigger-windows.js";
 import {
   parseManagedRestartWorkerArgs,
   runManagedRestartWorker,
@@ -63,13 +66,19 @@ export async function runWorkbridgeCliCommand(
       return;
     case "local_action_trigger_worker": {
       const parsed = parseLocalActionTriggerWorkerArgs(args);
-      const config = parsed.configSnapshotPath
+      const snapshot = parsed.configSnapshotPath
         ? await loadWindowsLocalActionTriggerConfigSnapshot(
             parsed.configSnapshotPath,
             parsed.configSnapshotSha256 ?? "",
           )
+        : undefined;
+      const config = snapshot
+        ? { allowedRoots: snapshot.allowedRoots, stateDir: snapshot.stateDir }
         : loadConfig();
       const result = await runLocalActionTriggerWorker({ ...parsed, config });
+      if (snapshot?.runtimeWorktreePath && result.status !== "duplicate") {
+        await releaseWindowsLocalActionTriggerRuntimeWorktree(snapshot.runtimeWorktreePath);
+      }
       if (result.status !== "completed") process.exitCode = 1;
     }
   }
