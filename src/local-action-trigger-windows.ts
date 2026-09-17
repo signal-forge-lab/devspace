@@ -135,7 +135,10 @@ export async function protectWindowsLocalActionTriggerRuntimeWorktree(
   currentCliPath: string,
   triggerId: string,
 ): Promise<string | undefined> {
-  const cliDirectory = dirname(resolve(currentCliPath));
+  const resolvedCliPath = resolve(currentCliPath);
+  const managedWorktreeMarker = `${sep}.workbridge${sep}worktrees${sep}`.toLowerCase();
+  if (!resolvedCliPath.toLowerCase().includes(managedWorktreeMarker)) return undefined;
+  const cliDirectory = dirname(resolvedCliPath);
   let worktreeRoot: string;
   let gitDir: string;
   let commonGitDir: string;
@@ -146,9 +149,7 @@ export async function protectWindowsLocalActionTriggerRuntimeWorktree(
     gitDir = resolveGitPath(cliDirectory, rawGitDir);
     commonGitDir = resolveGitPath(cliDirectory, rawCommonGitDir);
   } catch (error) {
-    const managedWorktreeMarker = `${sep}.workbridge${sep}worktrees${sep}`.toLowerCase();
-    if (resolve(currentCliPath).toLowerCase().includes(managedWorktreeMarker)) throw error;
-    return undefined;
+    throw error;
   }
   if (gitDir.toLowerCase() === commonGitDir.toLowerCase()) return undefined;
   worktreeRoot = resolve(worktreeRoot);

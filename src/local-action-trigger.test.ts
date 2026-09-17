@@ -339,7 +339,7 @@ try {
   );
 
   const runtimeRepo = join(root, "runtime-repo");
-  const runtimeWorktree = join(root, "runtime-linked-worktree");
+  const runtimeWorktree = join(root, ".workbridge", "worktrees", "runtime-linked-worktree");
   await mkdir(runtimeRepo, { recursive: true });
   await execFileAsync("git", ["init", runtimeRepo]);
   await writeFile(join(runtimeRepo, "package.json"), "{}\n", "utf8");
@@ -362,6 +362,15 @@ try {
   );
   await releaseWindowsLocalActionTriggerRuntimeWorktree(runtimeWorktree);
   await execFileAsync("git", ["-C", runtimeRepo, "worktree", "remove", "--force", runtimeWorktree]);
+
+  const nonManagedWorktree = join(root, "ordinary-linked-worktree");
+  await execFileAsync("git", ["-C", runtimeRepo, "worktree", "add", "--detach", nonManagedWorktree, "HEAD"]);
+  const ordinaryRuntime = await protectWindowsLocalActionTriggerRuntimeWorktree(
+    join(nonManagedWorktree, "package.json"),
+    "ordinary-runtime-test",
+  );
+  assert.equal(ordinaryRuntime, undefined);
+  await execFileAsync("git", ["-C", runtimeRepo, "worktree", "remove", "--force", nonManagedWorktree]);
 
   assert.throws(
     () => parseLocalActionTriggerWorkerArgs([
