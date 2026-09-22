@@ -4,7 +4,7 @@
 
 ## Summary
 
-Keep the server core unchanged and remove only the Windows assumptions that block first macOS use of the existing Monitor control path and Secure Tunnel helper. Preserve Windows by delegating to the accepted PowerShell launch/tunnel implementations. Keep native artifact download fail-closed on macOS until an actual Mac filesystem-safety gate is available.
+Keep the server core unchanged and remove only the Windows assumptions that block first macOS use of the existing Monitor control path and Secure Tunnel helper. Preserve Windows by delegating to the accepted PowerShell launch/tunnel implementations. Adopt upstream's descriptor-relative Darwin artifact destination implementation rather than maintaining a downstream macOS fail-closed fork.
 
 ## Technical Context
 
@@ -20,14 +20,14 @@ Keep the server core unchanged and remove only the Windows assumptions that bloc
 
 **Project Type**: MCP server + desktop monitor
 
-**Constraints**: Do not broaden filesystem trust, do not expose credentials, do not regress Windows runtime, do not claim unverified Mac native artifact support
+**Constraints**: Do not broaden filesystem trust, do not expose credentials, do not regress Windows runtime, do not claim production-ready Mac behavior before live validation
 
 ## Constitution Check
 
 - Explicit authority: this spec defines the offline macOS-readiness contract.
 - Minimal correct change: reuse server core, current Windows scripts, Node stdlib, and Tauri host; no new framework/dependency.
 - Verification: new platform-resolution tests plus existing full gates.
-- Security: artifact download remains disabled on macOS; tunnel secret remains environment-only at the child-process boundary.
+- Security: macOS artifact download uses upstream descriptor-relative filesystem operations and existing integrity/overwrite/traversal limits; tunnel secret remains environment-only at the child-process boundary.
 
 ## Project Structure
 

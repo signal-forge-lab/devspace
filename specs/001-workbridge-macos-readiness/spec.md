@@ -34,15 +34,15 @@ As a developer, I want the repository's canonical monitor launch command to have
 2. **Given** macOS, **When** `monitor:tauri:launch` is invoked, **Then** it builds the host release binary if missing and launches that binary detached.
 3. **Given** macOS where desktop memory sampling is not yet implemented, **When** the Monitor asks for status, **Then** status remains usable and desktop memory is reported as unavailable rather than failing the whole request.
 
-### User Story 3 - Preserve security boundaries until Mac-specific validation exists (Priority: P1)
+### User Story 3 - Preserve security boundaries while enabling native artifact download (Priority: P1)
 
-As a Workbridge maintainer, I want filesystem-sensitive capabilities to remain fail-closed until macOS-native safety is proven.
+As a Workbridge maintainer, I want macOS native artifact download to use the upstream descriptor-relative filesystem implementation without weakening the existing filesystem boundary.
 
-**Independent Test**: Existing artifact tests continue to report macOS as unsupported.
+**Independent Test**: Artifact tests report macOS as supported by the Darwin destination adapter while preserving overwrite, traversal, symlink, integrity, and size-limit protections.
 
 **Acceptance Scenarios**:
 
-1. **Given** `process.platform === "darwin"`, **When** native artifact download support is queried, **Then** it remains disabled.
+1. **Given** `process.platform === "darwin"`, **When** native artifact download support is queried, **Then** it is enabled through the upstream descriptor-relative Darwin destination adapter.
 2. **Given** the portable Secure Tunnel helper, **When** credentials or tunnel identity are missing or invalid, **Then** it fails closed without printing secrets.
 
 ### Edge Cases
@@ -63,7 +63,7 @@ As a Workbridge maintainer, I want filesystem-sensitive capabilities to remain f
 - **FR-005**: Secure Tunnel orchestration MUST expose one platform-neutral Node entrypoint; Windows MAY delegate to the existing PowerShell implementation.
 - **FR-006**: The portable Secure Tunnel path MUST NOT print, persist, or place the resolved control-plane secret in command arguments.
 - **FR-007**: The canonical Tauri launch command MUST dispatch safely for Windows and macOS.
-- **FR-008**: macOS `download_artifact` MUST remain disabled until a secure native/descriptor-anchored destination implementation is validated on macOS.
+- **FR-008**: macOS `download_artifact` MUST use the upstream descriptor-relative Darwin destination implementation and MUST preserve the same no-overwrite, no-traversal, no-symlink-following, integrity, and size-limit boundaries as the existing supported platforms.
 - **FR-009**: Windows-only local-action scheduling and the provisioned Windows-only Codebase Memory pilot are out of scope for this offline preparation.
 
 ## Success Criteria
@@ -73,7 +73,7 @@ As a Workbridge maintainer, I want filesystem-sensitive capabilities to remain f
 - **SC-001**: Existing Windows tests and `verify:rebase` continue to pass.
 - **SC-002**: New platform-resolution tests cover Windows and macOS state, tunnel, and monitor-launch behavior.
 - **SC-003**: Tauri Rust tests pass on the current host and the macOS-specific code type-checks when a macOS target/toolchain is available.
-- **SC-004**: No macOS-only capability is reported as fully supported without an actual Mac validation run.
+- **SC-004**: No macOS capability is reported as production-validated without an actual Mac validation run, even when its implementation is present and covered by cross-platform tests.
 
 ## Assumptions
 

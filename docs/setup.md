@@ -164,10 +164,11 @@ existing `~/.config/sops/secrets/global.sops.json` via `sops`. The secret is
 passed to the tunnel client through its environment, not as a command-line
 value.
 
-Native `download_artifact` remains deliberately disabled on macOS. Its current
-Linux and Windows implementations rely on platform-specific filesystem safety
-primitives, so macOS support must stay fail-closed until its destination and
-publish path is implemented and validated on an actual Mac filesystem.
+Native `download_artifact` is supported on Linux, macOS, and Windows. macOS
+uses the upstream Darwin destination adapter with descriptor-relative `*at`
+filesystem operations so destination traversal never falls back to an unpinned
+path. Treat the overall Mac desktop stack as production-ready only after the
+live Mac validation gates below have also passed.
 
 If your tunnel URL changes, update the persisted value before starting:
 

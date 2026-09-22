@@ -78,6 +78,52 @@ test("global instruction symlinks may target user-managed files outside agentDir
   );
 });
 
+test("global skill directory links may target user-managed skills outside workspace roots", async (t) => {
+  const context = await fixture(t);
+  const agentDir = join(context.root, ".agent-skill-link-test");
+  const skillSourceRoot = join(agentDir, "skills");
+  const linkedSkill = join(skillSourceRoot, "linked-skill");
+  const targetSkill = join(context.outsideRoot, "skills", "linked-skill");
+  const targetSkillFile = join(targetSkill, "SKILL.md");
+  await mkdir(skillSourceRoot, { recursive: true });
+  await mkdir(targetSkill, { recursive: true });
+  await writeFile(
+    targetSkillFile,
+    [
+      "---",
+      "name: linked-skill",
+      "description: Linked global skill.",
+      "---",
+      "",
+      "# Linked Skill",
+    ].join("\n"),
+  );
+  await symlink(
+    targetSkill,
+    linkedSkill,
+    platform() === "win32" ? "junction" : "dir",
+  );
+
+  const config = loadConfig(writeTestDevspaceConfig(
+    join(context.root, ".devspace-skill-link-home"),
+    {
+      server: { port: 1 },
+      workspaces: {
+        allowedRoots: [context.root],
+        worktreeRoot: join(context.root, ".devspace", "skill-link-worktrees"),
+      },
+      skills: { agentDir },
+    },
+  ));
+  const registry = new WorkspaceRegistry(config);
+  const opened = await registry.openWorkspace(context.root);
+  const skill = opened.workspace.skills.find((candidate) => candidate.name === "linked-skill");
+  assert.ok(skill);
+
+  const resolved = await registry.resolveReadPath(opened.workspace, skill.filePath);
+  assert.equal(resolved.absolutePath, await realpath(targetSkillFile));
+});
+
 test("workspace instruction symlinks cannot escape the workspace", {
   skip: platform() === "win32",
 }, async (t) => {

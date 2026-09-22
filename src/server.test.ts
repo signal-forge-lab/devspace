@@ -158,18 +158,18 @@ test("open_workspace reports aggregate review availability", async (t) => {
 });
 
 test("show_changes reviews an unborn repository through the MCP tool surface", async (t) => {
-  const context = await fixture(t, { uiEnabled: false });
+  const context = await fixture(t, { uiEnabled: false, widgets: "full" });
   await git(context.project, ["init"]);
 
   const opened = structuredContent(await callOpen(context.client, context.project, "unborn-review"));
-  const workspaceId = opened.workspace_id;
+  const workspaceId = opened.workspaceId;
   assert.equal(typeof workspaceId, "string");
   assert.deepEqual(opened.review, { available: true });
 
   await writeFile(join(context.project, "created-after-open.txt"), "new file\n");
   const review = await context.client.callTool({
     name: "show_changes",
-    arguments: { workspace_id: workspaceId },
+    arguments: { workspaceId },
   });
   const card = responseCard(review);
 
