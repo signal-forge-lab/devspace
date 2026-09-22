@@ -52,6 +52,9 @@ export interface ToolLogFields {
   retryContext?: string;
   shell?: string;
   tty?: boolean;
+  sessionId?: number;
+  running?: boolean;
+  exitCode?: number;
   success: boolean;
   durationMs: number;
   error?: string;
