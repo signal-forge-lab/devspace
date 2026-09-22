@@ -372,13 +372,13 @@ function parseIndexedProject(text: string): string {
 }
 
 function defaultCodebaseMemoryBinary(stateDir: string): string {
-  if (process.platform !== "win32" || process.arch !== "x64") {
-    throw new Error("Codebase Memory pilot currently requires the provisioned Windows x64 v0.10.8 binary.");
-  }
   return join(stateDir, "codebase-memory", `v${CODEBASE_MEMORY_VERSION}`, "portable", "codebase-memory-mcp.exe");
 }
 
 async function verifyManagedBinary(binaryPath: string): Promise<void> {
+  if (process.platform !== "win32" || process.arch !== "x64") {
+    throw new Error("Codebase Memory pilot currently requires the provisioned Windows x64 v0.10.8 binary.");
+  }
   const key = resolve(binaryPath);
   let verification = verifiedManagedBinaries.get(key);
   if (!verification) {

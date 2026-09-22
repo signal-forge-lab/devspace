@@ -115,6 +115,24 @@ const connector = async (): Promise<CodebaseMemoryClient> => {
   };
 };
 
+const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+const archDescriptor = Object.getOwnPropertyDescriptor(process, "arch");
+assert.ok(platformDescriptor);
+assert.ok(archDescriptor);
+Object.defineProperty(process, "platform", { ...platformDescriptor, value: "darwin" });
+Object.defineProperty(process, "arch", { ...archDescriptor, value: "arm64" });
+try {
+  const nonWindowsManager = new CodebaseMemoryManager({ stateDir: "C:/state" });
+  await assert.rejects(
+    () => nonWindowsManager.run("ws-mac", "C:/repo", "architecture", {}),
+    /Codebase Memory pilot currently requires the provisioned Windows x64 v0\.10\.8 binary/,
+  );
+  await nonWindowsManager.close();
+} finally {
+  Object.defineProperty(process, "platform", platformDescriptor);
+  Object.defineProperty(process, "arch", archDescriptor);
+}
+
 const manager = new CodebaseMemoryManager({
   stateDir: "C:/state",
   connector,
