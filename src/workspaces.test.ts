@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import { Result, type Result as BetterResult } from "better-result";
 import { loadConfig, type ServerConfig } from "./config.js";
 import { cleanupManagedWorktrees, GitWorktreeError } from "./git-worktrees.js";
+import { readFileTool } from "./pi-tools.js";
 import {
   SqliteWorkspaceStore,
   type WorkspaceStoreError,
@@ -122,6 +123,15 @@ test("global skill directory links may target user-managed skills outside worksp
 
   const resolved = await registry.resolveReadPath(opened.workspace, skill.filePath);
   assert.equal(resolved.absolutePath, await realpath(targetSkillFile));
+  const response = await readFileTool(
+    { path: resolved.absolutePath },
+    {
+      cwd: opened.workspace.root,
+      root: opened.workspace.root,
+      readRoots: resolved.readRoots,
+    },
+  );
+  assert.equal(response.isError, undefined);
 });
 
 test("workspace instruction symlinks cannot escape the workspace", {

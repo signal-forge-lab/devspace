@@ -466,13 +466,18 @@ export class WorkspaceRegistry {
       inputPath,
     );
     if (skillRead) {
+      const skillRoot = await resolveCanonicalAllowedPath(
+        skillRead.skill.baseDir,
+        workspace.root,
+        [skillRead.skill.baseDir],
+      );
       return {
         absolutePath: await resolveCanonicalAllowedPath(
           skillRead.absolutePath,
           workspace.root,
           [skillRead.skill.baseDir],
         ),
-        readRoots: [workspace.root, skillRead.skill.baseDir],
+        readRoots: [workspace.root, skillRoot],
         skillRead,
       };
     }
