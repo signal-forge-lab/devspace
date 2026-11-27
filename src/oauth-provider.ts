@@ -14,6 +14,7 @@ import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
 
 export interface OAuthConfig {
   ownerToken: string;
+  staticApiToken?: string;
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   refreshTokenGraceSeconds?: number;
@@ -264,6 +265,16 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
+    if (this.config.staticApiToken && safeEquals(token, this.config.staticApiToken)) {
+      return {
+        token,
+        clientId: "static-api-token",
+        scopes: this.config.scopes,
+        expiresAt: Math.floor(Date.now() / 1000) + this.config.accessTokenTtlSeconds,
+        resource: this.resourceServerUrl,
+      };
+    }
+
     const record = this.oauthStore.getAccessToken(hashToken(token));
 
     if (!record || record.expiresAt < Math.floor(Date.now() / 1000)) {

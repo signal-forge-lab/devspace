@@ -93,6 +93,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       ownerToken: parseRequiredSecret(
         env.DEVSPACE_OAUTH_OWNER_TOKEN ?? files.auth.ownerToken,
       ),
+      staticApiToken: parseOptionalStaticApiToken(env.DEVSPACE_STATIC_API_TOKEN),
       accessTokenTtlSeconds: stored.oauth.accessTokenTtlSeconds,
       refreshTokenTtlSeconds: stored.oauth.refreshTokenTtlSeconds,
       refreshTokenGraceSeconds: stored.oauth.refreshTokenGraceSeconds,
@@ -134,6 +135,18 @@ function normalizeAllowedHosts(hosts: string[]): string[] {
 
     return trimmed ? [trimmed] : [];
   })));
+}
+
+function parseOptionalStaticApiToken(value: string | undefined): string | undefined {
+  const secret = value?.trim();
+
+  if (!secret) return undefined;
+
+  if (secret.length < 32) {
+    throw new Error("DEVSPACE_STATIC_API_TOKEN must be at least 32 characters long.");
+  }
+
+  return secret;
 }
 
 function parseRequiredSecret(value: string | undefined): string {
